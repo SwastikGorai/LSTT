@@ -7,7 +7,15 @@ authors = [
     { name = "Swastik", email = "swastikgorai@gmail.com" }
 ]
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "gguf>=0.19.0",
+    "huggingface-hub>=2.8.0",
+    "jiwer>=4.0.0",
+    "numpy>=2.5.5",
+    "safetensors>=0.8.0",
+    "tokenizers>=1.0.1",
+    "transcribe-cpp>=0.6.0",
+]
 
 [project.scripts]
 lstt = "lstt:main"
