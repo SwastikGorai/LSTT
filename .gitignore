@@ -1,0 +1,16 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Private voice data, models, prebuilt binaries, raw results
+/recordings
+/models
+/results
+/transcribe-native-windows-x86_64-cpu-vulkan
