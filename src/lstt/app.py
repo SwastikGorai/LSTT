@@ -11,14 +11,18 @@ import time
 import tkinter as tk
 from dataclasses import asdict, dataclass, replace
 from logging.handlers import RotatingFileHandler
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from . import engine as engine_mod
+from . import modeldl
 from .audio import AudioCapture, AudioError, list_input_devices
 from .config import (
+    DEFAULT_MODEL_NAME,
     Config,
     config_dir,
+    default_model_path,
     load_config,
+    models_dir,
     resolve_model_path,
     save_config,
 )
@@ -253,6 +257,7 @@ class SettingsDialog:
         self.gate_var = tk.BooleanVar(value=cfg.energy_gate)
         self.gate_db_var = tk.StringVar(value=f"{cfg.gate_dbfs:g}")
         self.preview_var = tk.BooleanVar(value=cfg.stream_preview)
+        self.model_var = tk.StringVar(value=str(resolve_model_path(cfg)))
         self.hint_var = tk.StringVar(value=self._HINT)
 
         devices = ["System default", *devices]
@@ -331,8 +336,21 @@ class SettingsDialog:
         ttk.Label(audio, text="A clip whose loudest 20 ms frame is below the threshold is not transcribed.",
                   foreground="#555555").grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
+        model = ttk.LabelFrame(outer, text="Model", padding=10)
+        model.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        ttk.Label(model, textvariable=self.model_var, wraplength=420, foreground="#333333").grid(
+            row=0, column=0, sticky="w")
+        model_btns = ttk.Frame(model)
+        model_btns.grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Button(model_btns, text="Choose GGUF…", command=self._choose_model).pack(side="left")
+        ttk.Button(model_btns, text="Use default", command=self._use_default_model).pack(
+            side="left", padx=(8, 0))
+        ttk.Label(model, text="Any compatible .gguf works (e.g. a fine-tuned model). Saving with a "
+                              "new model reloads it.", wraplength=420, foreground="#555555").grid(
+            row=2, column=0, sticky="w", pady=(6, 0))
+
         exp = ttk.LabelFrame(outer, text="Experimental", padding=10)
-        exp.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        exp.grid(row=4, column=0, sticky="ew", pady=(0, 8))
         ttk.Checkbutton(exp, text="Live preview while recording", variable=self.preview_var).grid(
             row=0, column=0, sticky="w")
         ttk.Label(
@@ -343,9 +361,25 @@ class SettingsDialog:
         ).grid(row=1, column=0, sticky="w", pady=(4, 0))
 
         buttons = ttk.Frame(outer)
-        buttons.grid(row=4, column=0, sticky="e", pady=(4, 0))
+        buttons.grid(row=5, column=0, sticky="e", pady=(4, 0))
         ttk.Button(buttons, text="Cancel", command=self.cancel).pack(side="left", padx=(0, 8))
         ttk.Button(buttons, text="Save", command=self.save).pack(side="left")
+
+    def _choose_model(self) -> None:
+        if self._closed:
+            return
+        current = Path(self.model_var.get())
+        start = current.parent if current.parent.is_dir() else models_dir()
+        chosen = filedialog.askopenfilename(
+            parent=self.win, title="Choose a transcription model (.gguf)", initialdir=str(start),
+            filetypes=[("GGUF model", "*.gguf"), ("All files", "*.*")],
+        )
+        if chosen:
+            self.model_var.set(chosen)
+
+    def _use_default_model(self) -> None:
+        if not self._closed:
+            self.model_var.set(str(default_model_path()))
 
     def _toggle_capture(self) -> None:
         if self._closed:
@@ -416,6 +450,11 @@ class SettingsDialog:
         mic = self.mic_var.get().strip()
         if mic == "System default":
             mic = ""
+        model_sel = self.model_var.get().strip()
+        model_path = ""
+        if model_sel:
+            sel = Path(model_sel)
+            model_path = "" if sel.resolve() == default_model_path().resolve() else str(sel)
         new_cfg = replace(
             self.cfg,
             hotkey=hotkey,
@@ -427,6 +466,7 @@ class SettingsDialog:
             energy_gate=bool(self.gate_var.get()),
             gate_dbfs=gate_db,
             stream_preview=bool(self.preview_var.get()),
+            model_path=model_path,
         )
         ok, err = self.app.apply_settings(new_cfg)
         if not ok:
@@ -474,6 +514,86 @@ class _Job:
     audio_s: float
 
 
+@dataclass(frozen=True)
+class _Reload:
+    new_path: Path
+    old_path: Path
+    old_cfg: Config
+
+
+class _DownloadDialog:
+    """First-run model download progress window; the transfer runs on a daemon thread."""
+
+    def __init__(self, root: tk.Misc, dest: Path):
+        self._closed = False
+        self._cancel = threading.Event()
+        self._done = threading.Event()
+        self._progress = (0, modeldl.MODEL_SIZE)
+        self._result: Path | None = None
+        self._error: str | None = None
+        self.cancelled = False
+
+        self.win = tk.Toplevel(root)
+        self.win.title("LSTT — Download model")
+        self.win.resizable(False, False)
+        self.win.protocol("WM_DELETE_WINDOW", self.cancel)
+        frm = ttk.Frame(self.win, padding=14)
+        frm.grid(row=0, column=0, sticky="nsew")
+        ttk.Label(frm, text=f"Downloading {modeldl.MODEL_FILE} "
+                            f"({modeldl.MODEL_SIZE / 1e6:.0f} MB)").grid(row=0, column=0, sticky="w")
+        self.bar = ttk.Progressbar(frm, length=400, maximum=modeldl.MODEL_SIZE, mode="determinate")
+        self.bar.grid(row=1, column=0, sticky="ew", pady=(8, 4))
+        self.status = tk.StringVar(value="Connecting…")
+        ttk.Label(frm, textvariable=self.status).grid(row=2, column=0, sticky="w")
+        ttk.Button(frm, text="Cancel", command=self.cancel).grid(row=3, column=0, sticky="e", pady=(10, 0))
+        self.win.update_idletasks()
+        x = max(0, (self.win.winfo_screenwidth() - self.win.winfo_reqwidth()) // 2)
+        y = max(0, (self.win.winfo_screenheight() - self.win.winfo_reqheight()) // 2)
+        self.win.geometry(f"+{x}+{y}")
+        self.win.lift()
+        self.win.focus_force()
+
+        threading.Thread(target=self._run, args=(dest,), daemon=True).start()
+        self.win.after(100, self._poll)
+        self.win.wait_window()
+
+    def _run(self, dest: Path) -> None:
+        try:
+            self._result = modeldl.download_model(dest, progress=self._on_progress, cancel=self._cancel)
+        except modeldl.DownloadCancelled:
+            self.cancelled = True
+        except Exception as exc:
+            log.exception("model download failed")
+            self._error = str(exc)
+        finally:
+            self._done.set()
+
+    def _on_progress(self, done: int, total: int) -> None:
+        self._progress = (done, total)
+
+    def cancel(self) -> None:
+        self._cancel.set()
+        try:
+            self.status.set("Cancelling…")
+        except tk.TclError:
+            pass
+
+    def _poll(self) -> None:
+        if self._closed:
+            return
+        try:
+            if self._done.is_set():
+                self._closed = True
+                self.win.destroy()
+                return
+            done, total = self._progress
+            self.bar["value"] = done
+            self.status.set(f"{done / 1e6:.0f} / {total / 1e6:.0f} MB ({done * 100 / total:.0f}%)")
+            self.win.after(100, self._poll)
+        except tk.TclError:
+            self._closed = True
+
+
 class LsttApp:
     def __init__(self, cfg: Config):
         self.config = cfg
@@ -509,6 +629,10 @@ class LsttApp:
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.report_callback_exception = self._tk_exception
+        if not self._ensure_model():
+            log.info("no model available; quitting")
+            self.shutdown()
+            return
         try:
             self.overlay = PreviewOverlay(self.root)
         except Exception:
@@ -529,6 +653,58 @@ class LsttApp:
 
     def _tk_exception(self, exc, val, tb) -> None:
         log.error("Tk callback failed", exc_info=(exc, val, tb))
+
+    def _ensure_model(self) -> bool:
+        """First run without a model: offer the official download or pick any .gguf."""
+        path = resolve_model_path(self.config)
+        if path.is_file():
+            return True
+        target = models_dir() / DEFAULT_MODEL_NAME
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            log.exception("creating models folder failed")
+        while True:
+            ans = messagebox.askyesnocancel(
+                "LSTT — speech model needed",
+                f"The speech model was not found:\n{path}\n\n"
+                f"Yes: download the official Q8_0 model ({modeldl.MODEL_SIZE / 1e6:.0f} MB) to\n{target}\n\n"
+                "No: choose an existing .gguf file (e.g. a fine-tuned model)\n"
+                "Cancel: quit LSTT",
+                parent=self.root,
+            )
+            if ans is None:
+                return False
+            if ans:
+                dlg = _DownloadDialog(self.root, target)
+                if dlg._result is not None:
+                    log.info("downloaded model to %s", dlg._result)
+                    if self.config.model_path:
+                        self.config.model_path = ""
+                        try:
+                            save_config(self.config)
+                        except Exception:
+                            log.exception("saving config after model download failed")
+                    return True
+                if dlg._error is not None:
+                    messagebox.showerror("Download failed", dlg._error, parent=self.root)
+                continue
+            selected = filedialog.askopenfilename(
+                parent=self.root, title="Choose a transcription model (.gguf)",
+                initialdir=str(target.parent),
+                filetypes=[("GGUF model", "*.gguf"), ("All files", "*.*")],
+            )
+            if not selected:
+                continue
+            self.config.model_path = selected
+            try:
+                save_config(self.config)
+            except Exception as exc:
+                log.exception("saving config failed")
+                messagebox.showerror("Could not save config", str(exc), parent=self.root)
+                continue
+            log.info("using model %s", selected)
+            return True
 
     def shutdown(self) -> None:
         if self._shutdown_done:
@@ -775,9 +951,48 @@ class LsttApp:
                     continue
                 if item is _STOP:
                     break
+                if isinstance(item, _Reload):
+                    eng = self._reload_engine(eng, item)
+                    if eng is None:
+                        break
+                    continue
                 self._process_job(eng, item)
         finally:
-            eng.close()
+            if eng is not None:
+                eng.close()
+
+    def _reload_engine(self, eng, job: _Reload):
+        """Swap the loaded model; on failure revert to the previous model and config."""
+        eng.close()
+        with self._lock:
+            self.engine = None
+            if self._closing:
+                return None
+        try:
+            new_eng = engine_mod.Transcriber(job.new_path)
+            warm_ms = new_eng.warmup()
+            log.info("model reloaded from %s (warmup %.0f ms)", job.new_path, warm_ms)
+        except Exception as exc:
+            log.exception("loading model %s failed", job.new_path)
+            self.ui_queue.put(("model_reload_failed", (str(exc), job.old_cfg)))
+            try:
+                new_eng = engine_mod.Transcriber(job.old_path)
+                new_eng.warmup()
+                self.ui_queue.put(("notify", "Could not load model — reverted to the previous one."))
+            except Exception:
+                log.exception("restoring model %s failed", job.old_path)
+                self.ui_queue.put(("fatal", f"Could not load the model:\n{exc}"))
+                return None
+        with self._lock:
+            if self._closing:
+                new_eng.close()
+                return None
+            self.engine = new_eng
+            self.state = IDLE
+            self.status_msg = ""
+        self._refresh_tray()
+        self._start_trigger()
+        return new_eng
 
     def _maybe_preview(self, eng: engine_mod.Transcriber) -> None:
         """Experimental streaming preview: re-transcribe all audio captured so far."""
@@ -939,6 +1154,9 @@ class LsttApp:
             return False, f"Could not save config:\n{exc}"
         self.config = new_cfg
         log.info("settings saved: %s", asdict(new_cfg))
+        if resolve_model_path(new_cfg).resolve() != resolve_model_path(old).resolve():
+            self._set_state(WARMING, "Loading model…")
+            self.jobs.put(_Reload(resolve_model_path(new_cfg), resolve_model_path(old), old))
         return True, ""
 
     def dialog_finished(self, dialog: SettingsDialog) -> None:
@@ -997,6 +1215,17 @@ class LsttApp:
         elif kind == "preview_hide":
             if self.overlay is not None:
                 self.overlay.hide()
+        elif kind == "model_reload_failed":
+            err, old_cfg = payload
+            self.config = old_cfg
+            try:
+                save_config(old_cfg)
+            except Exception:
+                log.exception("reverting config after failed model load failed")
+            try:
+                messagebox.showerror("Could not load model", err)
+            except Exception:
+                log.exception("showing model error dialog failed")
         elif kind == "fatal":
             log.error("fatal startup error: %s", payload)
             try:

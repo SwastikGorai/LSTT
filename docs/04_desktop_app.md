@@ -15,12 +15,16 @@ focused cursor.
 | `src/lstt/engine.py` | Local `transcribe.dll` Q8_0 Vulkan wrapper: `language="en"`, `timestamps="none"`, warm-up call |
 | `src/lstt/inject.py` | Clipboard save/restore + `SendInput` Ctrl+V paste; Unicode `SendInput` typing fallback |
 | `src/lstt/textutil.py` | 20 ms-frame energy gate; conservative repetition-loop guard |
-| `src/lstt/config.py` | `%APPDATA%\lstt\config.json` load/save + validation |
-| `tests/test_core.py` | Pure-logic tests (gate, guard, hotkey parse, trigger state machines, capture, config) |
+| `src/lstt/config.py` | `%APPDATA%\lstt\config.json` load/save + validation; model resolution (repo model in dev, `%LOCALAPPDATA%\lstt\models` when frozen, absolute `model_path` = custom/fine-tuned GGUF) |
+| `src/lstt/modeldl.py` | Official Q8_0 GGUF downloader: pinned HF revision, Range resume via `.part`, size + SHA-256 verification |
+| `src/lstt/__main__.py` | Entry point for `python -m lstt` and the PyInstaller executable |
+| `packaging/` | Self-contained Windows build: `build_windows.ps1`, `lstt.spec` (PyInstaller), `lstt.iss` (Inno Setup), `make_icon.py` |
+| `tests/test_core.py` | Pure-logic tests (gate, guard, hotkey parse, trigger state machines, capture, config, frozen root, model path/download/reload) |
 | `tests/test_gui_integration.py` | Opt-in Tk + clipboard + SendInput + job-path checks |
 
-New dependencies (already in `uv.lock`): `sounddevice`, `pynput`, `pystray`, `pillow`; `tkinter` comes
-with Python. No SPIR-V compiler / CMake / Vulkan SDK / large download was needed.
+Dev dependencies (in `uv.lock`): runtime `sounddevice`, `pynput`, `pystray`, `pillow` (`tkinter` comes
+with Python); build-only `pyinstaller`. No SPIR-V compiler / CMake / Vulkan SDK / large download was
+needed.
 
 ## Flow
 
@@ -95,12 +99,90 @@ uv run lstt
 - Tray icon colors: grey = warming, blue = ready, red = recording, amber = transcribing.
 - Left/right-click tray menu: **Settings…**, **Cancel recording**, **Quit**.
 - Settings dialog: shortcut capture, hold/toggle, verbatim/clean, paste/type, restore-clipboard,
-  microphone picker, energy gate + threshold, experimental live-preview checkbox. Saving applies
-  immediately (hotkey listener restarts, microphone stream reopens if changed).
+  microphone picker, model picker (**Choose GGUF…** / **Use default**; saving a changed model reloads it
+  in the worker), energy gate + threshold, experimental live-preview checkbox. Saving applies
+  immediately (hotkey listener restarts, microphone stream reopens if changed, engine reloads if the
+  model changed).
 - Logs: `%APPDATA%\lstt\lstt.log` (rotated at 1 MB, one backup). Native runtime messages are routed
   to the same log; transcripts are **not** written to the log (only lengths/timings).
-- Config: `%APPDATA%\lstt\config.json` (created on first Settings save). `LSTT_CONFIG_DIR` overrides
-  the folder for testing.
+- Config: `%APPDATA%\lstt\config.json` (created on first Settings save / model choice).
+  `LSTT_CONFIG_DIR` overrides the config folder for testing.
+
+## Model handling (external model, fine-tuned models welcome)
+
+The GGUF weights are **not bundled** in the app or installer: they are large, replaceable, and may be
+fine-tuned/tuned per user. Resolution (`lstt.config`):
+
+1. `model_path` empty (`""`, the default): when running from this repo and
+   `models/cohere-nano/cohere-transcribe-2.0-nano-Q8_0.gguf` exists, use it (dev flow unchanged);
+   otherwise use `%LOCALAPPDATA%\lstt\models\cohere-transcribe-2.0-nano-Q8_0.gguf`
+   (`LSTT_MODELS_DIR` overrides the folder).
+2. `model_path` absolute: use that `.gguf` (any compatible `cohere_v2` GGUF, e.g. a fine-tuned model).
+3. `model_path` relative: resolved against the app root (`LSTT.exe` folder when frozen). Old configs
+   whose `model_path` equals the legacy default `models/cohere-nano/cohere-transcribe-2.0-nano-Q8_0.gguf`
+   are normalized to `""` on load so they follow the default instead of looking inside the install dir.
+
+**First run without a model** (before the tray/worker start) shows a Tk prompt:
+
+- **Yes** — download the official Q8_0 GGUF from Hugging Face
+  (`handy-computer/cohere-transcribe-2.0-nano-gguf`, pinned revision
+  `e964315c3683c5c767418452ccce0819f455ac11`, 527,797,280 bytes, expected SHA-256
+  `2afb16bc…6fcbcd89`) into `%LOCALAPPDATA%\lstt\models\` with a progress/cancel window. The download
+  (`src/lstt/modeldl.py`, stdlib `urllib`) streams to `*.part`, resumes via HTTP `Range` on retry, checks
+  exact size and SHA-256, then renames; a bad hash deletes the partial file.
+- **No** — pick any existing `.gguf` via the file dialog; the absolute path is saved as `model_path`.
+- **Cancel** — quit LSTT.
+
+**Swapping models later**: tray → Settings… → **Model** shows the current path with **Choose GGUF…**
+and **Use default**. Saving with a different model sets the tray to Warming and queues a reload in the
+worker: the old engine is closed, the new model is loaded + warmed, then state returns to Idle and the
+trigger restarts. If loading fails, the app reverts `config.json` to the previous model, reloads it,
+shows the error dialog and notifies. Fine-tuning itself (DoRA/Phase 4) is not implemented here — this is
+the hook for dropping in your fine-tuned GGUF.
+
+## Self-contained build (standalone exe + installer, model separate)
+
+Target users need no Python and no `uv`: download `LSTTSetup-0.1.0.exe`, install per-user, run LSTT
+from the Start Menu (or extract `dist\LSTT\` anywhere and run `LSTT.exe`). Only the first-run model
+download needs network access; with your own `.gguf` it is fully offline.
+
+Build on this machine (requires `uv`, the native runtime folder, and optionally Inno Setup 6
+`ISCC.exe` — installed per-user under `%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
+```
+
+What the script does:
+
+1. `packaging/make_icon.py` draws `build/lstt.ico` from the tray icon for the exe/installer.
+2. `uv run pyinstaller packaging/lstt.spec` builds a windowed (no console) **onedir** bundle
+   `dist\LSTT\LSTT.exe` + `_internal\` (~71 MB: Python 3.14 runtime, Tcl/Tk, numpy, Pillow, pynput,
+   pystray, sounddevice + PortAudio, transcribe_cpp; the duplicate `transcribe_cpp_native` wheel DLLs
+   are excluded because the app always loads the bundled `transcribe.dll` via `TRANSCRIBE_LIBRARY`).
+3. Copies `transcribe-native-windows-x86_64-cpu-vulkan\` (~51 MB including licenses) next to
+   `LSTT.exe`. When frozen, `config.ROOT` is the folder containing `LSTT.exe`, so the native runtime
+   resolves inside the bundle. **No model is copied** — `dist\LSTT\` has no `models\` folder.
+4. Compiles `packaging/lstt.iss` (Inno Setup 6, LZMA2/max) to `dist\LSTTSetup-0.1.0.exe`:
+   per-user install to `{localappdata}\Programs\LSTT` (no admin prompt), Start Menu shortcut, optional
+   desktop shortcut and optional **Start LSTT when I sign in** (Startup-folder shortcut), uninstaller,
+   and an `AppMutex` check for `Local\LSTT_Dictation_Tray` so Setup notices a running instance.
+
+Sizes measured locally: `dist\LSTT\` = **131.2 MB**, installer = **29.3 MB**, installed app = **135.6 MB**
+(1077 files; PyInstaller bundle + uninstaller, no model). The model adds ~503 MB once, stored outside
+the install dir in `%LOCALAPPDATA%\lstt\models\` (or wherever a chosen `.gguf` lives), so it survives
+uninstall/upgrades and is shared by `uv run lstt` when the repo model is absent. Runtime config/log stay
+in `%APPDATA%\lstt\`; uninstalling leaves config, log and models in place. Requirements on the target
+machine: Windows 10/11 x64 and a GPU driver with Vulkan support (`vulkan-1.dll` comes from the GPU
+driver, not from the installer).
+
+Known distribution limits: the exe/installer are unsigned, so SmartScreen will warn until code signing
+is added; no auto-update; no CPU fallback if no Vulkan device is available (startup shows an error
+dialog and logs the reason); a single-file `--onefile` exe was rejected (it would unpack the runtime on
+every launch); the model download has no mirror/proxy setting (uses system proxy via `urllib`);
+`AppMutex`/upgrade flows and non-default install dirs are UNVERIFIED beyond the silent install/uninstall
+test below; the first-run Tk dialogs were verified by window presence + unit tests, not clicked through
+in the frozen GUI.
 
 ### Defaults
 
@@ -114,7 +196,7 @@ uv run lstt
 | `mic` | `""` | Empty = current Windows default microphone via WASAPI; otherwise `"Windows WASAPI \\| Name"` / `"MME \\| Name"` |
 | `energy_gate` | `true` | |
 | `gate_dbfs` | `-60.0` | Loudest 20 ms frame RMS threshold |
-| `model_path` | `models/cohere-nano/cohere-transcribe-2.0-nano-Q8_0.gguf` | Relative to repo root, or absolute |
+| `model_path` | `""` | Empty = repo model in dev, else `%LOCALAPPDATA%\lstt\models\cohere-transcribe-2.0-nano-Q8_0.gguf`; absolute = custom/fine-tuned `.gguf`; relative = against app root. Legacy default path in old configs is normalized to `""` |
 | `stream_preview` | `false` | Experimental live preview overlay while recording (see section above); final paste unchanged |
 
 External macros (Logitech/Stream Deck/AHK/Windows mouse software) work by emitting the configured
@@ -124,8 +206,10 @@ by the trigger hooks, so a hotkey that collides with typed characters or Ctrl+V 
 
 ## Verification done locally (2026-12-27)
 
-- `uv run python -m unittest discover -s tests` → **37 tests, OK (7 GUI skipped)** (includes new
-  preview scheduling/throttling/cancellation test).
+- `uv run python -m unittest discover -s tests` → **45 tests, OK (7 GUI skipped)** (includes preview
+  scheduling/throttling/cancellation, frozen-root, model path default/legacy normalization, downloader
+  Range-resume / bad-hash / Range-ignored against a local HTTP server, and model-reload success /
+  failure-revert / `apply_settings` reload-queue tests).
 - `$env:LSTT_GUI_TESTS='1'; uv run python -m unittest tests.test_gui_integration -v` → **7/7 OK**
   (paste round-trip with Unicode + newline + clipboard restore; type mode clipboard untouched; rich
   clipboard typed and preserved; `_process_job` paste path; focus-changed protection; preview
@@ -151,6 +235,30 @@ by the trigger hooks, so a hotkey that collides with typed characters or Ctrl+V 
   in 54 ms (`release-to-done 56 ms`) — no speech was present, so this was a plumbing/gate test, not
   a speech dictation measurement. Graceful quit test: mainloop exited in 1.85 s, worker joined,
   engine closed, audio stream closed.
+- Frozen build (model **not** bundled): `dist\LSTT\` = **131.2 MB** (1077 files with uninstaller in
+  install test), installer `dist\LSTTSetup-0.1.0.exe` = **29.3 MB**.
+  - First-run prompt: frozen `LSTT.exe` with fresh temp `LSTT_CONFIG_DIR` + empty temp `LSTT_MODELS_DIR`
+    stayed alive and showed a visible `#32770` dialog titled `LSTT - speech model needed` (enumerated
+    windows of the process; not clicked through).
+  - Default external model: temp `LSTT_MODELS_DIR` junction → repo `models\cohere-nano`, fresh config;
+    log showed model loaded from `...\lstt_models_junction\cohere-transcribe-2.0-nano-Q8_0.gguf` on
+    Vulkan0 (502.2 MiB weights copied), warmup **85.8 ms** (encode 65.0, decode 17.4), WASAPI mic
+    opened, `engine ready on Vulkan0`, `listening for ctrl+alt+space (hold)`.
+  - Custom absolute `model_path` in `config.json` (repo GGUF): log showed it loaded from
+    `D:\...\models\cohere-nano\cohere-transcribe-2.0-nano-Q8_0.gguf` on Vulkan0, warmup 85 ms,
+    listening — model is fully external/replaceable in the frozen app.
+  - Installer: silent per-user install (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=<temp>`)
+    exit 0 → 1077 files, 135.6 MB, **no `models\` folder**, native DLL present, Start Menu shortcut and
+    uninstaller created. Fresh config + empty models dir → same first-run dialog title. With the models
+    junction → installed exe loaded the external model on Vulkan0, `engine ready` (warmup 3143 ms, cold
+    first run), `listening`. Silent uninstall exit 0 → exe/uninstaller/Start Menu shortcut removed;
+    config/log kept. (Tray clicks, Settings dialog model picker and first-run download/choose buttons
+    were not driven in the frozen GUI — same code as the dev app; UNVERIFIED.)
+  - Model source: HF API tree lists `cohere-transcribe-2.0-nano-Q8_0.gguf` = 527,797,280 B, LFS SHA-256
+    `2afb16bc…6fcbcd89`, identical to `Get-FileHash` of the local GGUF; HEAD of the pinned
+    `resolve/e964315c…/…gguf` URL → 200, `content-length: 527797280`, `accept-ranges: bytes`. A full
+    503 MB download through the app was not repeated locally (same bytes/hash as the local file); the
+    downloader was tested against a local HTTP server (resume, ignored Range, bad hash).
 
 ## Known limits / UNVERIFIED
 
@@ -174,7 +282,14 @@ by the trigger hooks, so a hotkey that collides with typed characters or Ctrl+V 
   shows only the last 600 characters, sits on the primary monitor (fixed bottom-center), and topmost
   windows may be hidden behind exclusive-fullscreen apps. The first preview waits ~1.1 s after
   recording starts, so very short push-to-talk clips show no preview text.
-- No launch-on-login, installer, code signing, or auto-update yet. The custom fused encoder/persistent
-  decoder engine is still awaiting approval (see `docs/03_optimization_plan.md`).
+- The GGUF model is **not bundled**: first run needs either the ~503 MB official download or an
+  existing compatible `.gguf`. Fine-tuning itself (DoRA / Phase 4) is not built — the app only lets you
+  point at any fine-tuned/compatible GGUF (Settings → Model / first-run picker). Swapping models reloads
+  the engine in the worker (verified with fake engines in unit tests); loading a second real GGUF on the
+  GPU and the frozen GUI picker/download buttons are **UNVERIFIED**.
+- Installer/executable are unsigned (SmartScreen warns) and have no auto-update; setup is per-user only
+  (`{localappdata}\Programs\LSTT`). Start-at-sign-in is an optional Startup-folder shortcut, not a
+  service. The custom fused encoder/persistent decoder engine is still awaiting approval (see
+  `docs/03_optimization_plan.md`).
 - English only (`language="en"`), no word timestamps, stock Q8_0 GGUF unchanged (timestamp heads
   still resident, 51.3 MiB — dropped only in the future custom engine).

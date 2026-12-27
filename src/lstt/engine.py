@@ -70,7 +70,7 @@ class Transcriber:
         self._tcp = _load_backend()
         if not Path(model_path).is_file():
             raise FileNotFoundError(
-                f"Model file not found: {model_path} (put the Q8_0 GGUF there or set model_path in config.json)"
+                f"Model file not found: {model_path} (pick a GGUF in Settings or set model_path in config.json)"
             )
         dev = _pick_device(self._tcp, device_name)
         if dev is None:

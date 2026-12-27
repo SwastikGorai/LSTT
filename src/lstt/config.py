@@ -4,11 +4,21 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_MODEL_REL = "models/cohere-nano/cohere-transcribe-2.0-nano-Q8_0.gguf"
+
+def _app_root() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[2]
+
+
+ROOT = _app_root()
+DEFAULT_MODEL_NAME = "cohere-transcribe-2.0-nano-Q8_0.gguf"
+# Default model_path of older config files; treated as "" (follow the default) on load.
+LEGACY_MODEL_REL = "models/cohere-nano/" + DEFAULT_MODEL_NAME
 MODES = ("hold", "toggle")
 STYLES = ("verbatim", "clean")
 INSERT_MODES = ("paste", "type")
@@ -24,7 +34,7 @@ class Config:
     mic: str = ""
     energy_gate: bool = True
     gate_dbfs: float = -60.0
-    model_path: str = DEFAULT_MODEL_REL
+    model_path: str = ""  # "" = default_model_path(); absolute path = custom/fine-tuned GGUF
     stream_preview: bool = False
 
 
@@ -40,8 +50,28 @@ def config_path() -> Path:
     return config_dir() / "config.json"
 
 
+def models_dir() -> Path:
+    """Writable per-user folder for GGUF models (survives upgrades/uninstall)."""
+    override = os.environ.get("LSTT_MODELS_DIR")
+    if override:
+        return Path(override)
+    base = os.environ.get("LOCALAPPDATA")
+    return (Path(base) if base else Path.home() / "AppData" / "Local") / "lstt" / "models"
+
+
+def default_model_path() -> Path:
+    """Repo model when running from the checkout, else the per-user models folder."""
+    if not getattr(sys, "frozen", False):
+        repo = ROOT / "models" / "cohere-nano" / DEFAULT_MODEL_NAME
+        if repo.is_file():
+            return repo
+    return models_dir() / DEFAULT_MODEL_NAME
+
+
 def resolve_model_path(cfg: Config) -> Path:
-    p = Path(cfg.model_path) if cfg.model_path else Path(DEFAULT_MODEL_REL)
+    if not cfg.model_path:
+        return default_model_path()
+    p = Path(cfg.model_path)
     return p if p.is_absolute() else ROOT / p
 
 
@@ -80,7 +110,9 @@ def config_from_dict(data: dict) -> Config:
             d.gate_dbfs = f
     model = data.get("model_path")
     if isinstance(model, str) and model.strip():
-        d.model_path = model.strip()
+        val = model.strip()
+        if val.replace("\\", "/") != LEGACY_MODEL_REL:
+            d.model_path = val
     return d
 
 

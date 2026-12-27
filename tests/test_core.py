@@ -10,7 +10,7 @@ from unittest import mock
 
 import numpy as np
 
-from lstt.config import Config, config_from_dict, load_config, save_config
+from lstt.config import Config, config_from_dict, load_config, resolve_model_path, save_config
 from lstt.hotkeys import (
     Hotkey,
     KeyCapture,
@@ -318,6 +318,42 @@ class ConfigTests(unittest.TestCase):
             p.write_text(json.dumps({"hotkey": "CTRL_R"}), encoding="utf-8")
             self.assertEqual(load_config(p).hotkey, "ctrl_r")
 
+    def test_frozen_root_is_next_to_exe(self):
+        import sys
+
+        import lstt.config as config_mod
+
+        self.assertEqual(config_mod._app_root(), Path(__file__).resolve().parents[1])
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(sys, "executable", str(Path(td) / "LSTT.exe")):
+            self.assertEqual(config_mod._app_root(), Path(td).resolve())
+
+    def test_model_path_defaults_and_legacy(self):
+        import os
+        import sys
+
+        import lstt.config as config_mod
+
+        self.assertEqual(resolve_model_path(Config()), config_mod.default_model_path())
+        with tempfile.TemporaryDirectory() as td:
+            custom = Path(td) / "my-finetune.gguf"
+            self.assertEqual(resolve_model_path(Config(model_path=str(custom))), custom)
+            self.assertEqual(resolve_model_path(Config(model_path="models/x.gguf")),
+                             config_mod.ROOT / "models/x.gguf")
+            with mock.patch.dict(os.environ, {"LSTT_MODELS_DIR": td}):
+                self.assertEqual(config_mod.models_dir(), Path(td))
+        self.assertEqual(config_from_dict({"model_path": config_mod.LEGACY_MODEL_REL}).model_path, "")
+        self.assertEqual(
+            config_from_dict({"model_path": "models\\cohere-nano\\cohere-transcribe-2.0-nano-Q8_0.gguf"}).model_path,
+            "",
+        )
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.dict(os.environ, {"LSTT_MODELS_DIR": td}):
+            self.assertEqual(config_mod.default_model_path(),
+                             Path(td) / config_mod.DEFAULT_MODEL_NAME)
+
 
 class WinStructTests(unittest.TestCase):
     def test_input_struct_size(self):
@@ -325,6 +361,167 @@ class WinStructTests(unittest.TestCase):
 
         self.assertEqual(inject.ctypes.sizeof(inject.INPUT), 40)
         self.assertEqual(inject.ctypes.sizeof(inject.KEYBDINPUT), 24)
+
+
+class ModelDownloadTests(unittest.TestCase):
+    def _serve(self, payload: bytes, ranges: bool = True):
+        import http.server
+
+        state = {"requests": []}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                rng = self.headers.get("Range")
+                state["requests"].append(rng)
+                start = 0
+                if ranges and rng and rng.startswith("bytes="):
+                    start = int(rng[6:].split("-")[0])
+                    self.send_response(206)
+                else:
+                    self.send_response(200)
+                body = payload[start:]
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}/model.gguf", state
+
+    def test_download_verifies_and_resumes_part(self):
+        import hashlib
+
+        import lstt.modeldl as modeldl
+
+        payload = b"x" * 5000 + b"y" * 3000
+        digest = hashlib.sha256(payload).hexdigest()
+        url, state = self._serve(payload)
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "m.gguf"
+            dest.with_name("m.gguf.part").write_bytes(payload[:5000])
+            seen = []
+            out = modeldl.download_model(dest, url=url, size=len(payload), sha256=digest,
+                                         progress=lambda d, t: seen.append((d, t)))
+            self.assertEqual(out, dest)
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertFalse(dest.with_name("m.gguf.part").exists())
+            self.assertEqual(state["requests"], ["bytes=5000-"])
+            self.assertEqual(seen[0], (5000, len(payload)))
+
+    def test_range_ignored_restarts_from_zero(self):
+        import hashlib
+
+        import lstt.modeldl as modeldl
+
+        payload = b"abc" * 1000
+        url, _ = self._serve(payload, ranges=False)
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "m.gguf"
+            dest.with_name("m.gguf.part").write_bytes(b"stale")
+            modeldl.download_model(dest, url=url, size=len(payload),
+                                   sha256=hashlib.sha256(payload).hexdigest())
+            self.assertEqual(dest.read_bytes(), payload)
+
+    def test_bad_sha_deletes_part(self):
+        import hashlib
+
+        import lstt.modeldl as modeldl
+
+        payload = b"z" * 100
+        url, _ = self._serve(payload)
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "m.gguf"
+            with self.assertRaises(OSError):
+                modeldl.download_model(dest, url=url, size=len(payload),
+                                       sha256=hashlib.sha256(b"other").hexdigest())
+            self.assertFalse(dest.exists())
+            self.assertFalse(dest.with_name("m.gguf.part").exists())
+
+
+class ModelReloadTests(unittest.TestCase):
+    def _app(self):
+        import lstt.app as app_mod
+
+        app = app_mod.LsttApp(Config(model_path="old.gguf"))
+        app._start_trigger = lambda: None
+        return app_mod, app
+
+    def test_reload_switches_model_and_sets_idle(self):
+        app_mod, app = self._app()
+
+        class FakeEng:
+            def __init__(self, path):
+                self.path = path
+                self.closed = False
+
+            def warmup(self):
+                return 1.0
+
+            def close(self):
+                self.closed = True
+
+        old = FakeEng("old")
+        with mock.patch.object(app_mod.engine_mod, "Transcriber", FakeEng):
+            new = app._reload_engine(old, app_mod._Reload(Path("new.gguf"), Path("old.gguf"), Config()))
+        self.assertTrue(old.closed)
+        self.assertIs(app.engine, new)
+        self.assertEqual(app.engine.path, Path("new.gguf"))
+        self.assertEqual(app.state, app_mod.IDLE)
+        self.assertTrue(app.ui_queue.empty())
+
+    def test_reload_failure_reverts_to_old_model(self):
+        app_mod, app = self._app()
+        old_cfg = Config(model_path="old.gguf")
+        calls = []
+
+        class FakeEng:
+            def __init__(self, path):
+                calls.append(str(path))
+                if "bad" in str(path):
+                    raise RuntimeError("bad model")
+
+            def warmup(self):
+                return 1.0
+
+            def close(self):
+                pass
+
+        old = FakeEng("old.gguf")
+        calls.clear()
+        with mock.patch.object(app_mod.engine_mod, "Transcriber", FakeEng), \
+                self.assertLogs("lstt.app", level="ERROR"):
+            eng = app._reload_engine(old, app_mod._Reload(Path("bad.gguf"), Path("old.gguf"), old_cfg))
+        self.assertEqual(calls, ["bad.gguf", "old.gguf"])
+        self.assertIsNotNone(eng)
+        self.assertEqual(app.state, app_mod.IDLE)
+        kind, payload = app.ui_queue.get_nowait()
+        self.assertEqual(kind, "model_reload_failed")
+        self.assertEqual(payload[1], old_cfg)
+
+    def test_apply_settings_model_change_queues_reload(self):
+        from dataclasses import replace
+
+        import os
+
+        app_mod, app = self._app()
+        app.audio = object()  # microphone unchanged, so apply_settings must not touch it
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"LSTT_CONFIG_DIR": td}):
+            old_path = Path(td) / "old.gguf"
+            new_path = Path(td) / "new.gguf"
+            app.config = replace(app.config, model_path=str(old_path))
+            ok, err = app.apply_settings(replace(app.config, model_path=str(new_path)))
+            self.assertTrue(ok, err)
+            self.assertEqual(app.state, app_mod.WARMING)
+            job = app.jobs.get_nowait()
+            self.assertIsInstance(job, app_mod._Reload)
+            self.assertEqual(job.new_path, new_path)
+            self.assertEqual(job.old_path, old_path)
+            self.assertEqual(job.old_cfg.model_path, str(old_path))
 
 
 class PreviewCancelTests(unittest.TestCase):

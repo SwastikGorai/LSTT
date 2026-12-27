@@ -13,6 +13,11 @@ Indian-English dictation.
   modes, settings dialog, energy gate, repetition guard and clipboard restore. Optional experimental
   **live preview overlay** during recording (`stream_preview`; snapshot re-transcription every ~0.9 s,
   final paste still from the full clip). See [docs/04_desktop_app.md](docs/04_desktop_app.md).
+- **Self-contained Windows build (model not bundled)**: `packaging\build_windows.ps1` produces
+  `dist\LSTT\LSTT.exe` (portable folder with bundled Python runtime + native Vulkan DLLs) and a 29 MB
+  per-user installer `dist\LSTTSetup-0.1.0.exe` — no `uv`/Python install needed on the target machine.
+  On first run the app downloads the official Q8_0 GGUF (~503 MB) into `%LOCALAPPDATA%\lstt\models` or
+  lets the user pick any `.gguf` (e.g. a fine-tuned model); Settings → Model swaps/reloads models.
 
 - [docs/01_findings.md](docs/01_findings.md) — hardware/Vulkan audit, GGUF + HF model inspection, runtime and community-GGUF audit
 - [docs/02_baseline.md](docs/02_baseline.md) — measured F16/Q8_0 Vulkan + CPU baselines, VRAM, accuracy, failure modes
@@ -30,7 +35,8 @@ src/lstt/               desktop tray app + runtime wrapper (uv project)
   engine.py             local transcribe.dll Q8_0 Vulkan wrapper (en, no timestamps)
   inject.py             clipboard paste / Unicode typing / focus guard
   textutil.py           energy gate + repetition-loop guard
-  config.py             %APPDATA%\lstt\config.json
+  modeldl.py            resumable, SHA-256-verified official GGUF download
+  config.py             %APPDATA%\lstt\config.json + per-user models folder resolution
 tests/                  unittest suite (GUI integration opt-in with LSTT_GUI_TESTS=1)
 bench/                  measurement scripts (uv run python bench/<script>.py)
   _native.py            loads local transcribe.dll via TRANSCRIBE_LIBRARY + add_dll_directory
@@ -44,6 +50,7 @@ bench/                  measurement scripts (uv run python bench/<script>.py)
   inspect_gguf.py       GGUF tensor/field dump
   fetch_hf_meta.py      downloads only the small HF config/tokenizer/fp8-scale files
   make_fixtures.py      silence / noise / short / >35 s test wavs
+packaging/              self-contained Windows build (PyInstaller spec, Inno Setup script, build script)
 docs/                   findings, baseline, optimization plan, desktop app
 microbench/             planned shader microbenchmarks (not run)
 results/                raw JSON/CSV/logs (gitignored: may contain transcripts)
@@ -61,11 +68,25 @@ uv run python -m unittest discover -s tests
 $env:LSTT_GUI_TESTS='1'; uv run python -m unittest tests.test_gui_integration -v   # focuses a Tk window, touches clipboard
 uv run python bench/runtime_probe.py models/cohere-nano/cohere-transcribe-2.0-nano-F16.gguf
 uv run python bench/analyze_baseline.py
+
+# Self-contained Windows build (model not bundled): no Python/uv needed on the target machine
+powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
+#   → dist\LSTT\LSTT.exe          portable folder (~131 MB: runtime + native Vulkan DLLs, no model)
+#   → dist\LSTTSetup-0.1.0.exe    per-user installer (~29 MB; Inno Setup 6 ISCC.exe on PATH/default path)
 ```
 
+The frozen build targets Windows 10/11 x64 with a Vulkan-capable GPU driver (the GPU driver provides
+`vulkan-1.dll`; it is not bundled). On first run with no model, LSTT offers to download the official
+Q8_0 GGUF (527,797,280 bytes, SHA-256 verified, resumable) into
+`%LOCALAPPDATA%\lstt\models\cohere-transcribe-2.0-nano-Q8_0.gguf` or to pick any existing `.gguf`
+(fine-tuned/custom); the model is external to the install, so it survives upgrades and can be swapped
+in Settings → Model. Config and log stay in `%APPDATA%\lstt`. The installer is unsigned (SmartScreen
+warns) and has no auto-update. Details in [docs/04_desktop_app.md](docs/04_desktop_app.md).
+
 Tray menu: Settings… (shortcut capture incl. mouse side buttons, hold/toggle, verbatim/clean,
-paste/type, microphone, energy gate, experimental live preview), Cancel recording, Quit. Config and
-log live under `%APPDATA%\lstt\`. See [docs/04_desktop_app.md](docs/04_desktop_app.md) for behavior,
+paste/type, microphone, model picker/reload, energy gate, experimental live preview), Cancel
+recording, Quit. Config and log live under `%APPDATA%\lstt\`; models under `%LOCALAPPDATA%\lstt\models\`
+(override with `LSTT_MODELS_DIR`). See [docs/04_desktop_app.md](docs/04_desktop_app.md) for behavior,
 limits and the verification log.
 
 Model files, private recordings, raw results, and the prebuilt native runtime are gitignored — never
