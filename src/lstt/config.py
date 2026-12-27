@@ -85,7 +85,7 @@ def config_from_dict(data: dict) -> Config:
 
         try:
             d.hotkey = Hotkey.parse(hotkey).spec
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             pass
     mode = data.get("mode")
     if isinstance(mode, str) and mode.lower() in MODES:
@@ -122,7 +122,7 @@ def load_config(path: Path | None = None) -> Config:
         data = json.loads(p.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return Config()
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return Config()
     return config_from_dict(data)
 

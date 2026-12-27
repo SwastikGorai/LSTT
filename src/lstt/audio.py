@@ -35,7 +35,7 @@ def list_input_devices() -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     for api_name in API_ORDER:
-        for i, d in enumerate(_devices()):
+        for d in _devices():
             if int(d["max_input_channels"]) <= 0:
                 continue
             api = apis[int(d["hostapi"])]["name"]
@@ -53,7 +53,7 @@ def resolve_input(label: str) -> tuple[int, str]:
     apis = _hostapis()
     devs = _devices()
     if not label:
-        for api_idx, api in enumerate(apis):
+        for api in apis:
             if api["name"] == "Windows WASAPI":
                 idx = int(api.get("default_input_device", -1))
                 if 0 <= idx < len(devs) and int(devs[idx]["max_input_channels"]) > 0:
@@ -89,15 +89,19 @@ class AudioCapture:
     def _make_stream(self, label: str):
         idx, canonical = resolve_input(label)
         api_name = _hostapis()[int(_devices()[idx]["hostapi"])]["name"]
-        kwargs: dict = dict(
-            samplerate=16000, channels=1, dtype="float32", device=idx, callback=self._callback
-        )
+        kwargs: dict = dict(samplerate=16000, channels=1, dtype="float32", device=idx, callback=self._callback)
         if api_name == "Windows WASAPI":
             kwargs["extra_settings"] = sd.WasapiSettings(auto_convert=True)
+        stream = None
         try:
             stream = sd.InputStream(**kwargs)
             stream.start()
         except Exception as exc:
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    log.debug("closing failed input stream failed", exc_info=True)
             raise AudioError(f"Could not open microphone {canonical}: {exc}") from exc
         return stream, canonical
 
@@ -153,11 +157,6 @@ class AudioCapture:
         with self._lock:
             self._recording = False
             self._chunks = []
-
-    @property
-    def recording(self) -> bool:
-        with self._lock:
-            return self._recording
 
     def close(self) -> None:
         with self._lock:

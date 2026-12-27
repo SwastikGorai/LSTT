@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -83,15 +84,18 @@ class Transcriber:
 
     def warmup(self) -> float:
         """One short synthetic call so pipelines are created before the first dictation."""
-        import time
-
         rng = np.random.default_rng(0)
         pcm = (rng.standard_normal(int(16000 * 1.2)) * 0.003).astype(np.float32)
         t = time.perf_counter()
         res = self.session.run(pcm, language="en", timestamps="none", transcript_style="verbatim")
         ms = (time.perf_counter() - t) * 1000.0
-        log.info("warmup %.1f ms (encode %.1f, decode %.1f), text=%r", ms, res.timings.encode_ms,
-                 res.timings.decode_ms, res.text)
+        log.info(
+            "warmup %.1f ms (encode %.1f, decode %.1f), text=%r",
+            ms,
+            res.timings.encode_ms,
+            res.timings.decode_ms,
+            res.text,
+        )
         return ms
 
     def transcribe(self, pcm: np.ndarray, style: str = "verbatim"):

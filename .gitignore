@@ -9,6 +9,9 @@ wheels/
 # Virtual environments
 .venv
 
+# Lint cache
+.ruff_cache/
+
 # Private voice data, models, prebuilt binaries, raw results
 /recordings
 /models

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 log = logging.getLogger("lstt.hotkeys")
 
@@ -14,35 +14,81 @@ VK_ESCAPE = 0x1B
 
 # Generic modifier vk -> group name used in combos.
 MODIFIER_VKS: dict[int, str] = {
-    0x11: "ctrl", 0xA2: "ctrl", 0xA3: "ctrl",
-    0x10: "shift", 0xA0: "shift", 0xA1: "shift",
-    0x12: "alt", 0xA4: "alt", 0xA5: "alt",
-    0x5B: "win", 0x5C: "win",
+    0x11: "ctrl",
+    0xA2: "ctrl",
+    0xA3: "ctrl",
+    0x10: "shift",
+    0xA0: "shift",
+    0xA1: "shift",
+    0x12: "alt",
+    0xA4: "alt",
+    0xA5: "alt",
+    0x5B: "win",
+    0x5C: "win",
 }
 MODIFIER_ORDER = ("ctrl", "alt", "shift", "win")
 MOD_ALIASES = {"control": "ctrl", "windows": "win", "meta": "win", "option": "alt"}
 
 # Specific left/right modifiers allowed as the main key of a single-key trigger.
 MODIFIER_MAIN_VKS: dict[str, int] = {
-    "ctrl_l": 0xA2, "ctrl_r": 0xA3,
-    "shift_l": 0xA0, "shift_r": 0xA1,
-    "alt_l": 0xA4, "alt_r": 0xA5,
-    "win_l": 0x5B, "win_r": 0x5C,
+    "ctrl_l": 0xA2,
+    "ctrl_r": 0xA3,
+    "shift_l": 0xA0,
+    "shift_r": 0xA1,
+    "alt_l": 0xA4,
+    "alt_r": 0xA5,
+    "win_l": 0x5B,
+    "win_r": 0x5C,
 }
 MOD_TOKENS_BY_VK = {v: k for k, v in MODIFIER_MAIN_VKS.items()}
 
 VK_TO_NAME: dict[int, str] = {
-    0x08: "backspace", 0x09: "tab", 0x0D: "enter", 0x13: "pause", 0x14: "caps_lock",
-    0x1B: "esc", 0x20: "space", 0x21: "page_up", 0x22: "page_down", 0x23: "end",
-    0x24: "home", 0x25: "left", 0x26: "up", 0x27: "right", 0x28: "down",
-    0x2C: "print_screen", 0x2D: "insert", 0x2E: "delete", 0x5D: "menu", 0x5F: "sleep",
-    0x90: "num_lock", 0x91: "scroll_lock",
-    0x6A: "num_multiply", 0x6B: "num_add", 0x6C: "num_separator", 0x6D: "num_subtract",
-    0x6E: "num_decimal", 0x6F: "num_divide",
-    0xAC: "volume_up", 0xAD: "volume_down", 0xAE: "mute", 0xAF: "media_play_pause",
-    0xB0: "media_next", 0xB1: "media_prev", 0xB2: "media_stop",
-    0xBA: ";", 0xBB: "=", 0xBC: ",", 0xBD: "-", 0xBE: ".", 0xBF: "/", 0xC0: "`",
-    0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xDE: "'",
+    0x08: "backspace",
+    0x09: "tab",
+    0x0D: "enter",
+    0x13: "pause",
+    0x14: "caps_lock",
+    0x1B: "esc",
+    0x20: "space",
+    0x21: "page_up",
+    0x22: "page_down",
+    0x23: "end",
+    0x24: "home",
+    0x25: "left",
+    0x26: "up",
+    0x27: "right",
+    0x28: "down",
+    0x2C: "print_screen",
+    0x2D: "insert",
+    0x2E: "delete",
+    0x5D: "menu",
+    0x5F: "sleep",
+    0x90: "num_lock",
+    0x91: "scroll_lock",
+    0x6A: "num_multiply",
+    0x6B: "num_add",
+    0x6C: "num_separator",
+    0x6D: "num_subtract",
+    0x6E: "num_decimal",
+    0x6F: "num_divide",
+    0xAC: "volume_up",
+    0xAD: "volume_down",
+    0xAE: "mute",
+    0xAF: "media_play_pause",
+    0xB0: "media_next",
+    0xB1: "media_prev",
+    0xB2: "media_stop",
+    0xBA: ";",
+    0xBB: "=",
+    0xBC: ",",
+    0xBD: "-",
+    0xBE: ".",
+    0xBF: "/",
+    0xC0: "`",
+    0xDB: "[",
+    0xDC: "\\",
+    0xDD: "]",
+    0xDE: "'",
 }
 for _i in range(26):
     VK_TO_NAME[0x41 + _i] = chr(ord("a") + _i)
@@ -72,12 +118,12 @@ class Hotkey:
     spec: str
 
     @classmethod
-    def parse(cls, spec: str) -> "Hotkey":
+    def parse(cls, spec: str) -> Hotkey:
         if not isinstance(spec, str) or not spec.strip():
             raise ValueError("empty shortcut")
         raw = spec.strip().lower()
         if raw.startswith("mouse."):
-            button = raw[len("mouse."):]
+            button = raw[len("mouse.") :]
             if button not in MOUSE_BUTTONS:
                 raise ValueError(f"unsupported mouse button {button!r}")
             return cls("mouse", frozenset(), 0, button, f"mouse.{button}")
@@ -108,15 +154,21 @@ class Hotkey:
 def _is_own_injection(data) -> bool:
     try:
         return int(data.dwExtraInfo or 0) == INJECT_MAGIC
-    except (TypeError, ValueError, AttributeError):
+    except TypeError, ValueError, AttributeError:
         return False
 
 
 class KeyboardTrigger:
     """State machine for a keyboard hotkey (hold-to-talk or press-to-toggle)."""
 
-    def __init__(self, hotkey: Hotkey, mode: str, on_start: Callable[[], bool],
-                 on_stop: Callable[[], None], on_cancel: Callable[[], None]):
+    def __init__(
+        self,
+        hotkey: Hotkey,
+        mode: str,
+        on_start: Callable[[], bool],
+        on_stop: Callable[[], None],
+        on_cancel: Callable[[], None],
+    ):
         self.hk = hotkey
         self.mode = mode
         self._on_start, self._on_stop, self._on_cancel = on_start, on_stop, on_cancel
@@ -124,8 +176,7 @@ class KeyboardTrigger:
         self._held: set[int] = set()
         self._suppressed: set[int] = set()
         self._active = False
-        self._main_is_modifier = (hotkey.vk in MODIFIER_VKS and hotkey.vk in MOD_TOKENS_BY_VK
-                                  and not hotkey.mods)
+        self._main_is_modifier = hotkey.vk in MODIFIER_VKS and hotkey.vk in MOD_TOKENS_BY_VK and not hotkey.mods
 
     def reset(self) -> None:
         with self._lock:
@@ -133,13 +184,8 @@ class KeyboardTrigger:
             self._held.clear()
             self._suppressed.clear()
 
-    @property
-    def active(self) -> bool:
-        return self._active
-
     def _mods(self, exclude: int | None = None) -> frozenset[str]:
-        return frozenset(MODIFIER_VKS[v] for v in self._held
-                         if v in MODIFIER_VKS and v != exclude)
+        return frozenset(MODIFIER_VKS[v] for v in self._held if v in MODIFIER_VKS and v != exclude)
 
     def _trigger_down(self) -> None:
         if self.mode == "hold":
@@ -183,7 +229,6 @@ class KeyboardTrigger:
                 self._suppressed.add(vk)
                 self._trigger_down()
                 return True
-            # key up
             self._held.discard(vk)
             consume = vk in self._suppressed
             self._suppressed.discard(vk)
@@ -195,8 +240,14 @@ class KeyboardTrigger:
 
 
 class MouseTrigger:
-    def __init__(self, hotkey: Hotkey, mode: str, on_start: Callable[[], bool],
-                 on_stop: Callable[[], None], on_cancel: Callable[[], None]):
+    def __init__(
+        self,
+        hotkey: Hotkey,
+        mode: str,
+        on_start: Callable[[], bool],
+        on_stop: Callable[[], None],
+        on_cancel: Callable[[], None],
+    ):
         self.hk = hotkey
         self.mode = mode
         self._on_start, self._on_stop, self._on_cancel = on_start, on_stop, on_cancel
@@ -253,8 +304,14 @@ def _mouse_button_from_msg(msg: int, data) -> tuple[str | None, bool | None]:
 class TriggerListener:
     """pynput hook wrapper around a KeyboardTrigger/MouseTrigger."""
 
-    def __init__(self, spec: str, mode: str, on_start: Callable[[], bool],
-                 on_stop: Callable[[], None], on_cancel: Callable[[], None]):
+    def __init__(
+        self,
+        spec: str,
+        mode: str,
+        on_start: Callable[[], bool],
+        on_stop: Callable[[], None],
+        on_cancel: Callable[[], None],
+    ):
         from pynput import keyboard, mouse
 
         self.hotkey = Hotkey.parse(spec)

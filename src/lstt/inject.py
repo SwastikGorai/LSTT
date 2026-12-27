@@ -90,8 +90,10 @@ kernel32.GlobalFree.restype = wintypes.HGLOBAL
 
 
 def _key_event(vk: int = 0, scan: int = 0, flags: int = 0) -> INPUT:
-    return INPUT(type=INPUT_KEYBOARD, u=INPUT._U(ki=KEYBDINPUT(
-        wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=INJECT_MAGIC)))
+    return INPUT(
+        type=INPUT_KEYBOARD,
+        u=INPUT._U(ki=KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=INJECT_MAGIC)),
+    )
 
 
 def _send(inputs: list[INPUT]) -> None:
@@ -104,12 +106,14 @@ def _send(inputs: list[INPUT]) -> None:
 
 
 def send_ctrl_v() -> None:
-    _send([
-        _key_event(vk=VK_CONTROL),
-        _key_event(vk=VK_V),
-        _key_event(vk=VK_V, flags=KEYEVENTF_KEYUP),
-        _key_event(vk=VK_CONTROL, flags=KEYEVENTF_KEYUP),
-    ])
+    _send(
+        [
+            _key_event(vk=VK_CONTROL),
+            _key_event(vk=VK_V),
+            _key_event(vk=VK_V, flags=KEYEVENTF_KEYUP),
+            _key_event(vk=VK_CONTROL, flags=KEYEVENTF_KEYUP),
+        ]
+    )
 
 
 def send_unicode(text: str) -> None:
@@ -123,7 +127,7 @@ def send_unicode(text: str) -> None:
         else:
             data = ch.encode("utf-16-le")
             for off in range(0, len(data), 2):
-                unit = int.from_bytes(data[off:off + 2], "little")
+                unit = int.from_bytes(data[off : off + 2], "little")
                 pending.append(_key_event(scan=unit, flags=KEYEVENTF_UNICODE))
                 pending.append(_key_event(scan=unit, flags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
         chars_in_chunk += 1

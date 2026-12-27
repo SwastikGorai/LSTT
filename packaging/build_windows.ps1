@@ -1,10 +1,7 @@
-# Build a self-contained LSTT app distribution (no model bundled):
-#   dist\LSTT\LSTT.exe           runnable folder (Python runtime + native Vulkan DLLs)
-#   dist\LSTTSetup-<version>.exe per-user installer (when Inno Setup ISCC is available)
-# The GGUF model is NOT shipped: on first run the app downloads the official Q8_0 GGUF into
-# %LOCALAPPDATA%\lstt\models or lets the user point at any .gguf (e.g. a fine-tuned model).
-# Requirements: uv, Python 3.14, transcribe-native-windows-x86_64-cpu-vulkan\, optionally
-# Inno Setup 6 (ISCC.exe).
+# Build a model-free LSTT distribution:
+#   dist\LSTT\LSTT.exe            portable folder (Python runtime + native Vulkan DLLs)
+#   dist\LSTTSetup-<version>.exe  per-user installer (when Inno Setup ISCC is available)
+# Requires uv, Python 3.14, and optionally Inno Setup 6 (ISCC.exe).
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
@@ -19,11 +16,19 @@ if (-not $iscc) {
     if ($cmd) { $iscc = $cmd.Source }
 }
 
-$native = Join-Path $root 'transcribe-native-windows-x86_64-cpu-vulkan'
-if (-not (Test-Path (Join-Path $native 'transcribe.dll'))) { throw "Missing native runtime: $native" }
-
 uv sync
-uv run python packaging/make_icon.py
+if ($LASTEXITCODE -ne 0) { throw "uv sync failed ($LASTEXITCODE)" }
+uv run --quiet python packaging/make_icon.py
+if ($LASTEXITCODE -ne 0) { throw "Icon generation failed ($LASTEXITCODE)" }
+
+$native = Join-Path $root 'transcribe-native-windows-x86_64-cpu-vulkan'
+$licenses = Join-Path $native 'licenses'
+if (-not (Test-Path (Join-Path $native 'transcribe.dll'))) {
+    $native = (uv run --quiet python -c "import pathlib, transcribe_cpp_native; print(pathlib.Path(transcribe_cpp_native.__file__).parent / '_native')").Trim()
+    $licenses = (uv run --quiet python -c "import pathlib, transcribe_cpp_native; print(next(pathlib.Path(transcribe_cpp_native.__file__).parents[1].glob('transcribe_cpp_native-*.dist-info')) / 'licenses')").Trim()
+    if (-not (Test-Path (Join-Path $native 'transcribe.dll'))) { throw "Missing transcribe.cpp native runtime DLLs" }
+}
+
 uv run pyinstaller packaging/lstt.spec --noconfirm --distpath dist --workpath build/pyinstaller
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed ($LASTEXITCODE)" }
 
@@ -31,6 +36,9 @@ $dist = Join-Path $root 'dist\LSTT'
 $nativeDest = Join-Path $dist 'transcribe-native-windows-x86_64-cpu-vulkan'
 if (Test-Path $nativeDest) { Remove-Item $nativeDest -Recurse -Force }
 Copy-Item $native $nativeDest -Recurse
+if ((Test-Path $licenses) -and -not (Test-Path (Join-Path $nativeDest 'licenses'))) {
+    Copy-Item $licenses (Join-Path $nativeDest 'licenses') -Recurse
+}
 
 if ($iscc) {
     & $iscc (Join-Path $root 'packaging\lstt.iss')

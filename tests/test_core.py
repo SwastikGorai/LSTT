@@ -1,5 +1,4 @@
 import json
-import math
 import tempfile
 import threading
 import time
@@ -12,12 +11,12 @@ import numpy as np
 
 from lstt.config import Config, config_from_dict, load_config, resolve_model_path, save_config
 from lstt.hotkeys import (
+    VK_ESCAPE,
     Hotkey,
-    KeyCapture,
     KeyboardTrigger,
+    KeyCapture,
     MouseCapture,
     MouseTrigger,
-    VK_ESCAPE,
 )
 from lstt.textutil import frame_rms_dbfs, gate_decision, strip_repetition_loop
 
@@ -54,7 +53,7 @@ class TextUtilTests(unittest.TestCase):
     def test_gate_uses_loudest_20ms_frame(self):
         sr = 16000
         pcm = np.zeros(sr, dtype=np.float32)
-        pcm[8000:8000 + 320] = 0.2  # one loud 20 ms frame inside 1 s of silence
+        pcm[8000 : 8000 + 320] = 0.2  # one loud 20 ms frame inside 1 s of silence
         self.assertTrue(gate_decision(pcm, threshold_dbfs=-60.0)[0])
 
     def test_repetition_loop_collapses_measured_hallucination(self):
@@ -278,9 +277,17 @@ class ConfigTests(unittest.TestCase):
     def test_roundtrip(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "config.json"
-            cfg = Config(hotkey="f9", mode="toggle", style="clean", insert_mode="type",
-                         restore_clipboard=False, mic="Windows WASAPI | Mic", energy_gate=False,
-                         gate_dbfs=-55.0, stream_preview=True)
+            cfg = Config(
+                hotkey="f9",
+                mode="toggle",
+                style="clean",
+                insert_mode="type",
+                restore_clipboard=False,
+                mic="Windows WASAPI | Mic",
+                energy_gate=False,
+                gate_dbfs=-55.0,
+                stream_preview=True,
+            )
             save_config(cfg, p)
             self.assertEqual(load_config(p), cfg)
             self.assertNotIn("\r", p.read_text(encoding="utf-8"))
@@ -293,11 +300,19 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(load_config(p), Config())
 
     def test_invalid_fields_fall_back_individually(self):
-        cfg = config_from_dict({
-            "hotkey": "ctrl+a+b", "mode": "sideways", "style": "clean", "insert_mode": "telepathy",
-            "restore_clipboard": "yes", "energy_gate": False, "gate_dbfs": 12, "mic": 5,
-            "stream_preview": "yes",
-        })
+        cfg = config_from_dict(
+            {
+                "hotkey": "ctrl+a+b",
+                "mode": "sideways",
+                "style": "clean",
+                "insert_mode": "telepathy",
+                "restore_clipboard": "yes",
+                "energy_gate": False,
+                "gate_dbfs": 12,
+                "mic": 5,
+                "stream_preview": "yes",
+            }
+        )
         self.assertEqual(cfg.hotkey, "ctrl+alt+space")
         self.assertEqual(cfg.mode, "hold")
         self.assertEqual(cfg.style, "clean")
@@ -324,9 +339,11 @@ class ConfigTests(unittest.TestCase):
         import lstt.config as config_mod
 
         self.assertEqual(config_mod._app_root(), Path(__file__).resolve().parents[1])
-        with tempfile.TemporaryDirectory() as td, \
-                mock.patch.object(sys, "frozen", True, create=True), \
-                mock.patch.object(sys, "executable", str(Path(td) / "LSTT.exe")):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(sys, "frozen", True, create=True),
+            mock.patch.object(sys, "executable", str(Path(td) / "LSTT.exe")),
+        ):
             self.assertEqual(config_mod._app_root(), Path(td).resolve())
 
     def test_model_path_defaults_and_legacy(self):
@@ -339,8 +356,7 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             custom = Path(td) / "my-finetune.gguf"
             self.assertEqual(resolve_model_path(Config(model_path=str(custom))), custom)
-            self.assertEqual(resolve_model_path(Config(model_path="models/x.gguf")),
-                             config_mod.ROOT / "models/x.gguf")
+            self.assertEqual(resolve_model_path(Config(model_path="models/x.gguf")), config_mod.ROOT / "models/x.gguf")
             with mock.patch.dict(os.environ, {"LSTT_MODELS_DIR": td}):
                 self.assertEqual(config_mod.models_dir(), Path(td))
         self.assertEqual(config_from_dict({"model_path": config_mod.LEGACY_MODEL_REL}).model_path, "")
@@ -348,11 +364,12 @@ class ConfigTests(unittest.TestCase):
             config_from_dict({"model_path": "models\\cohere-nano\\cohere-transcribe-2.0-nano-Q8_0.gguf"}).model_path,
             "",
         )
-        with tempfile.TemporaryDirectory() as td, \
-                mock.patch.object(sys, "frozen", True, create=True), \
-                mock.patch.dict(os.environ, {"LSTT_MODELS_DIR": td}):
-            self.assertEqual(config_mod.default_model_path(),
-                             Path(td) / config_mod.DEFAULT_MODEL_NAME)
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(sys, "frozen", True, create=True),
+            mock.patch.dict(os.environ, {"LSTT_MODELS_DIR": td}),
+        ):
+            self.assertEqual(config_mod.default_model_path(), Path(td) / config_mod.DEFAULT_MODEL_NAME)
 
 
 class WinStructTests(unittest.TestCase):
@@ -364,34 +381,29 @@ class WinStructTests(unittest.TestCase):
 
 
 class ModelDownloadTests(unittest.TestCase):
-    def _serve(self, payload: bytes, ranges: bool = True):
-        import http.server
+    class _Response:
+        def __init__(self, body: bytes, status: int):
+            self._body = body
+            self.status = status
 
-        state = {"requests": []}
+        def __enter__(self):
+            return self
 
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
+        def __exit__(self, *exc):
+            return False
 
-            def do_GET(self):
-                rng = self.headers.get("Range")
-                state["requests"].append(rng)
-                start = 0
-                if ranges and rng and rng.startswith("bytes="):
-                    start = int(rng[6:].split("-")[0])
-                    self.send_response(206)
-                else:
-                    self.send_response(200)
-                body = payload[start:]
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+        def read(self, size: int = -1) -> bytes:
+            if size < 0:
+                size = len(self._body)
+            chunk, self._body = self._body[:size], self._body[size:]
+            return chunk
 
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
-        return f"http://127.0.0.1:{srv.server_address[1]}/model.gguf", state
+    def _urlopen(self, body: bytes, status: int, requests: list):
+        def urlopen(req, timeout=60):
+            requests.append(req.get_header("Range"))
+            return self._Response(body, status)
+
+        return urlopen
 
     def test_download_verifies_and_resumes_part(self):
         import hashlib
@@ -400,17 +412,25 @@ class ModelDownloadTests(unittest.TestCase):
 
         payload = b"x" * 5000 + b"y" * 3000
         digest = hashlib.sha256(payload).hexdigest()
-        url, state = self._serve(payload)
-        with tempfile.TemporaryDirectory() as td:
+        requests = []
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(modeldl.urllib.request, "urlopen", self._urlopen(payload[5000:], 206, requests)),
+        ):
             dest = Path(td) / "m.gguf"
             dest.with_name("m.gguf.part").write_bytes(payload[:5000])
             seen = []
-            out = modeldl.download_model(dest, url=url, size=len(payload), sha256=digest,
-                                         progress=lambda d, t: seen.append((d, t)))
+            out = modeldl.download_model(
+                dest,
+                url="http://example.invalid/m.gguf",
+                size=len(payload),
+                sha256=digest,
+                progress=lambda d, t: seen.append((d, t)),
+            )
             self.assertEqual(out, dest)
             self.assertEqual(dest.read_bytes(), payload)
             self.assertFalse(dest.with_name("m.gguf.part").exists())
-            self.assertEqual(state["requests"], ["bytes=5000-"])
+            self.assertEqual(requests, ["bytes=5000-"])
             self.assertEqual(seen[0], (5000, len(payload)))
 
     def test_range_ignored_restarts_from_zero(self):
@@ -419,12 +439,15 @@ class ModelDownloadTests(unittest.TestCase):
         import lstt.modeldl as modeldl
 
         payload = b"abc" * 1000
-        url, _ = self._serve(payload, ranges=False)
-        with tempfile.TemporaryDirectory() as td:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(modeldl.urllib.request, "urlopen", self._urlopen(payload, 200, [])),
+        ):
             dest = Path(td) / "m.gguf"
             dest.with_name("m.gguf.part").write_bytes(b"stale")
-            modeldl.download_model(dest, url=url, size=len(payload),
-                                   sha256=hashlib.sha256(payload).hexdigest())
+            modeldl.download_model(
+                dest, url="http://example.invalid/m.gguf", size=len(payload), sha256=hashlib.sha256(payload).hexdigest()
+            )
             self.assertEqual(dest.read_bytes(), payload)
 
     def test_bad_sha_deletes_part(self):
@@ -433,12 +456,18 @@ class ModelDownloadTests(unittest.TestCase):
         import lstt.modeldl as modeldl
 
         payload = b"z" * 100
-        url, _ = self._serve(payload)
-        with tempfile.TemporaryDirectory() as td:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(modeldl.urllib.request, "urlopen", self._urlopen(payload, 200, [])),
+        ):
             dest = Path(td) / "m.gguf"
             with self.assertRaises(OSError):
-                modeldl.download_model(dest, url=url, size=len(payload),
-                                       sha256=hashlib.sha256(b"other").hexdigest())
+                modeldl.download_model(
+                    dest,
+                    url="http://example.invalid/m.gguf",
+                    size=len(payload),
+                    sha256=hashlib.sha256(b"other").hexdigest(),
+                )
             self.assertFalse(dest.exists())
             self.assertFalse(dest.with_name("m.gguf.part").exists())
 
@@ -493,8 +522,7 @@ class ModelReloadTests(unittest.TestCase):
 
         old = FakeEng("old.gguf")
         calls.clear()
-        with mock.patch.object(app_mod.engine_mod, "Transcriber", FakeEng), \
-                self.assertLogs("lstt.app", level="ERROR"):
+        with mock.patch.object(app_mod.engine_mod, "Transcriber", FakeEng), self.assertLogs("lstt.app", level="ERROR"):
             eng = app._reload_engine(old, app_mod._Reload(Path("bad.gguf"), Path("old.gguf"), old_cfg))
         self.assertEqual(calls, ["bad.gguf", "old.gguf"])
         self.assertIsNotNone(eng)
@@ -504,9 +532,8 @@ class ModelReloadTests(unittest.TestCase):
         self.assertEqual(payload[1], old_cfg)
 
     def test_apply_settings_model_change_queues_reload(self):
-        from dataclasses import replace
-
         import os
+        from dataclasses import replace
 
         app_mod, app = self._app()
         app.audio = object()  # microphone unchanged, so apply_settings must not touch it
@@ -565,7 +592,8 @@ class PreviewCancelTests(unittest.TestCase):
                         time.sleep(0.01)
                     raise AssertionError("preview was not cancelled")
                 return "Run the Docker build with Vulkan enabled.", SimpleNamespace(
-                    mel_ms=1.0, encode_ms=2.0, decode_ms=3.0)
+                    mel_ms=1.0, encode_ms=2.0, decode_ms=3.0
+                )
 
             def cancel(self):
                 self.cancel_evt.set()

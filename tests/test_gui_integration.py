@@ -163,13 +163,20 @@ class GuiIntegrationTests(unittest.TestCase):
             def transcribe(self, pcm, style):
                 assert style == "verbatim"
                 return "Run the Docker build with Vulkan enabled.", SimpleNamespace(
-                    mel_ms=1.0, encode_ms=2.0, decode_ms=3.0)
+                    mel_ms=1.0, encode_ms=2.0, decode_ms=3.0
+                )
 
         app = LsttApp(Config())
         app.state = TRANSCRIBING
         inject.copy_to_clipboard("ORIGINAL_CLIPBOARD_123")
-        job = _Job(pcm=np.zeros(320, dtype=np.float32), style="verbatim", insert_mode="paste",
-                   restore_clipboard=True, target_hwnd=self.hwnd, audio_s=1.0)
+        job = _Job(
+            pcm=np.zeros(320, dtype=np.float32),
+            style="verbatim",
+            insert_mode="paste",
+            restore_clipboard=True,
+            target_hwnd=self.hwnd,
+            audio_s=1.0,
+        )
         self.run_in_thread(lambda: app._process_job(FakeEngine(), job))
         self.assertEqual(self.text.get("1.0", "end-1c"), "Run the Docker build with Vulkan enabled.")
         self.assertEqual(inject.clipboard_snapshot().text, "ORIGINAL_CLIPBOARD_123")
@@ -180,13 +187,20 @@ class GuiIntegrationTests(unittest.TestCase):
         class FakeEngine:
             def transcribe(self, pcm, style):
                 return "Do not paste this into the wrong window.", SimpleNamespace(
-                    mel_ms=1.0, encode_ms=2.0, decode_ms=3.0)
+                    mel_ms=1.0, encode_ms=2.0, decode_ms=3.0
+                )
 
         app = LsttApp(Config())
         app.state = TRANSCRIBING
         inject.copy_to_clipboard("ORIGINAL_CLIPBOARD_123")
-        job = _Job(pcm=np.zeros(320, dtype=np.float32), style="verbatim", insert_mode="paste",
-                   restore_clipboard=True, target_hwnd=self.hwnd ^ 1, audio_s=1.0)
+        job = _Job(
+            pcm=np.zeros(320, dtype=np.float32),
+            style="verbatim",
+            insert_mode="paste",
+            restore_clipboard=True,
+            target_hwnd=self.hwnd ^ 1,
+            audio_s=1.0,
+        )
         self.run_in_thread(lambda: app._process_job(FakeEngine(), job))
         self.assertEqual(self.text.get("1.0", "end-1c"), "")
         self.assertEqual(app.last_outcome, "focus-changed-copied")
@@ -205,8 +219,11 @@ class GuiIntegrationTests(unittest.TestCase):
             self.root.update()
             self.assertTrue(overlay.visible)
             self.assertIn("Hello provisional preview", overlay.text)
-            self.assertEqual(inject.get_foreground_window(), self.hwnd,
-                             "showing the preview overlay must not take focus from the target app")
+            self.assertEqual(
+                inject.get_foreground_window(),
+                self.hwnd,
+                "showing the preview overlay must not take focus from the target app",
+            )
             overlay.hide()
             self.root.update()
             self.assertFalse(overlay.visible)

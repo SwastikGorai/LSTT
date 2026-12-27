@@ -11,11 +11,12 @@ import time
 import tkinter as tk
 from dataclasses import asdict, dataclass, replace
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from . import engine as engine_mod
 from . import modeldl
-from .audio import AudioCapture, AudioError, list_input_devices
+from .audio import AudioCapture, list_input_devices
 from .config import (
     DEFAULT_MODEL_NAME,
     Config,
@@ -46,8 +47,6 @@ _STATE_TITLES = {
 }
 
 
-# --------------------------------------------------------------------------- tray icon
-
 def _make_icon(state: str):
     from PIL import Image, ImageDraw
 
@@ -66,7 +65,7 @@ def _make_icon(state: str):
 
 
 class Tray:
-    def __init__(self, app: "LsttApp"):
+    def __init__(self, app: LsttApp):
         import pystray
 
         self.app = app
@@ -127,8 +126,6 @@ class Tray:
             log.exception("tray notification failed")
 
 
-# --------------------------------------------------------------------------- live preview overlay
-
 STREAM_PREVIEW_FIRST_S = 1.1
 STREAM_PREVIEW_INTERVAL_S = 0.9
 STREAM_PREVIEW_MIN_AUDIO_S = 1.0
@@ -152,12 +149,25 @@ class PreviewOverlay:
         self.win.configure(bg="#111827")
         self.outer = tk.Frame(self.win, bg="#111827", padx=14, pady=10)
         self.outer.pack(fill="both", expand=True)
-        tk.Label(self.outer, text="LIVE PREVIEW · EXPERIMENTAL", font=("Segoe UI", 8, "bold"),
-                 fg="#9ca3af", bg="#111827", anchor="w").pack(fill="x")
+        tk.Label(
+            self.outer,
+            text="LIVE PREVIEW · EXPERIMENTAL",
+            font=("Segoe UI", 8, "bold"),
+            fg="#9ca3af",
+            bg="#111827",
+            anchor="w",
+        ).pack(fill="x")
         self.text_var = tk.StringVar(master=self.win, value="Listening…")
-        self.label = tk.Label(self.outer, textvariable=self.text_var, font=("Segoe UI", 11),
-                              fg="#f9fafb", bg="#111827", justify="left", anchor="w",
-                              wraplength=self.WIDTH - 34)
+        self.label = tk.Label(
+            self.outer,
+            textvariable=self.text_var,
+            font=("Segoe UI", 11),
+            fg="#f9fafb",
+            bg="#111827",
+            justify="left",
+            anchor="w",
+            wraplength=self.WIDTH - 34,
+        )
         self.label.pack(fill="both", expand=True, pady=(4, 0))
         self._visible = False
         self._text = ""
@@ -171,8 +181,7 @@ class PreviewOverlay:
             if not hwnd:
                 return
             ex = int(_user32.GetWindowLongPtrW(ctypes.c_void_p(hwnd), GWL_EXSTYLE))
-            _user32.SetWindowLongPtrW(ctypes.c_void_p(hwnd), GWL_EXSTYLE,
-                                      ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+            _user32.SetWindowLongPtrW(ctypes.c_void_p(hwnd), GWL_EXSTYLE, ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
         except Exception:
             log.exception("could not set overlay no-activate style")
 
@@ -233,10 +242,8 @@ class PreviewOverlay:
             pass
 
 
-# --------------------------------------------------------------------------- settings dialog
-
 class SettingsDialog:
-    def __init__(self, app: "LsttApp", cfg: Config, devices: list[str]):
+    def __init__(self, app: LsttApp, cfg: Config, devices: list[str]):
         self.app = app
         self.cfg = cfg
         self._capturing = False
@@ -296,23 +303,25 @@ class SettingsDialog:
         hint.grid(row=1, column=0, sticky="w", pady=(6, 8))
         modes = ttk.Frame(shortcut)
         modes.grid(row=2, column=0, sticky="w")
-        ttk.Radiobutton(modes, text="Hold to talk (release to transcribe)", variable=self.mode_var,
-                        value="hold").pack(side="left", padx=(0, 12))
-        ttk.Radiobutton(modes, text="Press to toggle", variable=self.mode_var,
-                        value="toggle").pack(side="left")
+        ttk.Radiobutton(modes, text="Hold to talk (release to transcribe)", variable=self.mode_var, value="hold").pack(
+            side="left", padx=(0, 12)
+        )
+        ttk.Radiobutton(modes, text="Press to toggle", variable=self.mode_var, value="toggle").pack(side="left")
 
         output = ttk.LabelFrame(outer, text="Output", padding=10)
         output.grid(row=1, column=0, sticky="ew", pady=(0, 8))
         ttk.Label(output, text="Transcript style:").grid(row=0, column=0, sticky="w")
-        ttk.Radiobutton(output, text="Verbatim (keep fillers)", variable=self.style_var,
-                        value="verbatim").grid(row=0, column=1, sticky="w")
-        ttk.Radiobutton(output, text="Clean", variable=self.style_var,
-                        value="clean").grid(row=0, column=2, sticky="w")
+        ttk.Radiobutton(output, text="Verbatim (keep fillers)", variable=self.style_var, value="verbatim").grid(
+            row=0, column=1, sticky="w"
+        )
+        ttk.Radiobutton(output, text="Clean", variable=self.style_var, value="clean").grid(row=0, column=2, sticky="w")
         ttk.Label(output, text="Insert at cursor:").grid(row=1, column=0, sticky="w", pady=(4, 0))
-        ttk.Radiobutton(output, text="Paste (Ctrl+V)", variable=self.insert_var,
-                        value="paste").grid(row=1, column=1, sticky="w", pady=(4, 0))
-        ttk.Radiobutton(output, text="Type (Unicode keystrokes)", variable=self.insert_var,
-                        value="type").grid(row=1, column=2, sticky="w", pady=(4, 0))
+        ttk.Radiobutton(output, text="Paste (Ctrl+V)", variable=self.insert_var, value="paste").grid(
+            row=1, column=1, sticky="w", pady=(4, 0)
+        )
+        ttk.Radiobutton(output, text="Type (Unicode keystrokes)", variable=self.insert_var, value="type").grid(
+            row=1, column=2, sticky="w", pady=(4, 0)
+        )
         restore = ttk.Checkbutton(
             output,
             text="Restore clipboard after paste (rich clipboards are typed instead, never overwritten)",
@@ -323,41 +332,47 @@ class SettingsDialog:
         audio = ttk.LabelFrame(outer, text="Microphone", padding=10)
         audio.grid(row=2, column=0, sticky="ew", pady=(0, 8))
         ttk.Label(audio, text="Input:").grid(row=0, column=0, sticky="w")
-        mic_box = ttk.Combobox(audio, textvariable=self.mic_var, values=mic_values,
-                               state="readonly", width=56)
+        mic_box = ttk.Combobox(audio, textvariable=self.mic_var, values=mic_values, state="readonly", width=56)
         mic_box.grid(row=0, column=1, sticky="ew", padx=(8, 0))
         gate_row = ttk.Frame(audio)
         gate_row.grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Checkbutton(gate_row, text="Skip silence (energy gate)", variable=self.gate_var).pack(side="left")
         ttk.Label(gate_row, text="Threshold (dBFS):").pack(side="left", padx=(16, 4))
-        self.gate_spin = ttk.Spinbox(gate_row, from_=-120, to=-20, increment=1,
-                                     textvariable=self.gate_db_var, width=6)
+        self.gate_spin = ttk.Spinbox(gate_row, from_=-120, to=-20, increment=1, textvariable=self.gate_db_var, width=6)
         self.gate_spin.pack(side="left")
-        ttk.Label(audio, text="A clip whose loudest 20 ms frame is below the threshold is not transcribed.",
-                  foreground="#555555").grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Label(
+            audio,
+            text="A clip whose loudest 20 ms frame is below the threshold is not transcribed.",
+            foreground="#555555",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         model = ttk.LabelFrame(outer, text="Model", padding=10)
         model.grid(row=3, column=0, sticky="ew", pady=(0, 8))
         ttk.Label(model, textvariable=self.model_var, wraplength=420, foreground="#333333").grid(
-            row=0, column=0, sticky="w")
+            row=0, column=0, sticky="w"
+        )
         model_btns = ttk.Frame(model)
         model_btns.grid(row=1, column=0, sticky="w", pady=(6, 0))
         ttk.Button(model_btns, text="Choose GGUF…", command=self._choose_model).pack(side="left")
-        ttk.Button(model_btns, text="Use default", command=self._use_default_model).pack(
-            side="left", padx=(8, 0))
-        ttk.Label(model, text="Any compatible .gguf works (e.g. a fine-tuned model). Saving with a "
-                              "new model reloads it.", wraplength=420, foreground="#555555").grid(
-            row=2, column=0, sticky="w", pady=(6, 0))
+        ttk.Button(model_btns, text="Use default", command=self._use_default_model).pack(side="left", padx=(8, 0))
+        ttk.Label(
+            model,
+            text="Any compatible .gguf works (e.g. a fine-tuned model). Saving with a new model reloads it.",
+            wraplength=420,
+            foreground="#555555",
+        ).grid(row=2, column=0, sticky="w", pady=(6, 0))
 
         exp = ttk.LabelFrame(outer, text="Experimental", padding=10)
         exp.grid(row=4, column=0, sticky="ew", pady=(0, 8))
         ttk.Checkbutton(exp, text="Live preview while recording", variable=self.preview_var).grid(
-            row=0, column=0, sticky="w")
+            row=0, column=0, sticky="w"
+        )
         ttk.Label(
             exp,
             text="Re-transcribes the whole clip every ~0.9 s and shows provisional text in a no-focus "
-                 "overlay. The final transcript is still produced from the full clip and pasted on release.",
-            wraplength=400, foreground="#555555",
+            "overlay. The final transcript is still produced from the full clip and pasted on release.",
+            wraplength=400,
+            foreground="#555555",
         ).grid(row=1, column=0, sticky="w", pady=(4, 0))
 
         buttons = ttk.Frame(outer)
@@ -371,7 +386,9 @@ class SettingsDialog:
         current = Path(self.model_var.get())
         start = current.parent if current.parent.is_dir() else models_dir()
         chosen = filedialog.askopenfilename(
-            parent=self.win, title="Choose a transcription model (.gguf)", initialdir=str(start),
+            parent=self.win,
+            title="Choose a transcription model (.gguf)",
+            initialdir=str(start),
             filetypes=[("GGUF model", "*.gguf"), ("All files", "*.*")],
         )
         if chosen:
@@ -395,8 +412,9 @@ class SettingsDialog:
             controller.start()
         except Exception as exc:
             controller.stop()
-            messagebox.showerror("Shortcut capture failed", f"Could not install the capture hook:\n{exc}",
-                                 parent=self.win)
+            messagebox.showerror(
+                "Shortcut capture failed", f"Could not install the capture hook:\n{exc}", parent=self.win
+            )
             return
         self._capture = controller
         self._capturing = True
@@ -436,16 +454,18 @@ class SettingsDialog:
         try:
             hotkey = Hotkey.parse(self.hotkey_var.get().strip().lower()).spec
         except ValueError as exc:
-            messagebox.showwarning("Invalid shortcut", f"{exc}\n\nClick Record shortcut… and try again.",
-                                   parent=self.win)
+            messagebox.showwarning(
+                "Invalid shortcut", f"{exc}\n\nClick Record shortcut… and try again.", parent=self.win
+            )
             return
         try:
             gate_db = float(self.gate_db_var.get())
             if not (-120.0 <= gate_db <= 0.0):
                 raise ValueError
         except ValueError:
-            messagebox.showwarning("Invalid threshold", "Energy-gate threshold must be between -120 and 0 dBFS.",
-                                   parent=self.win)
+            messagebox.showwarning(
+                "Invalid threshold", "Energy-gate threshold must be between -120 and 0 dBFS.", parent=self.win
+            )
             return
         mic = self.mic_var.get().strip()
         if mic == "System default":
@@ -502,8 +522,6 @@ class SettingsDialog:
             pass
 
 
-# --------------------------------------------------------------------------- app controller
-
 @dataclass(frozen=True)
 class _Job:
     pcm: object
@@ -539,8 +557,9 @@ class _DownloadDialog:
         self.win.protocol("WM_DELETE_WINDOW", self.cancel)
         frm = ttk.Frame(self.win, padding=14)
         frm.grid(row=0, column=0, sticky="nsew")
-        ttk.Label(frm, text=f"Downloading {modeldl.MODEL_FILE} "
-                            f"({modeldl.MODEL_SIZE / 1e6:.0f} MB)").grid(row=0, column=0, sticky="w")
+        ttk.Label(frm, text=f"Downloading {modeldl.MODEL_FILE} ({modeldl.MODEL_SIZE / 1e6:.0f} MB)").grid(
+            row=0, column=0, sticky="w"
+        )
         self.bar = ttk.Progressbar(frm, length=400, maximum=modeldl.MODEL_SIZE, mode="determinate")
         self.bar.grid(row=1, column=0, sticky="ew", pady=(8, 4))
         self.status = tk.StringVar(value="Connecting…")
@@ -599,7 +618,6 @@ class LsttApp:
         self.config = cfg
         self._lock = threading.RLock()
         self.state = WARMING
-        self.status_msg = ""
         self._closing = False
         self._shutdown_done = False
         self.settings_open = False
@@ -613,7 +631,6 @@ class LsttApp:
         self.root: tk.Tk | None = None
         self.jobs: queue.Queue = queue.Queue()
         self.ui_queue: queue.Queue = queue.Queue()
-        self.last_text = ""
         self.last_outcome = ""
         self._worker: threading.Thread | None = None
         self.overlay: PreviewOverlay | None = None
@@ -621,9 +638,6 @@ class LsttApp:
         self._recording_gen = 0
         self._next_preview_at = 0.0
         self._preview_running = False
-        self._last_preview_text = ""
-
-    # ---- lifecycle
 
     def run(self) -> None:
         self.root = tk.Tk()
@@ -690,7 +704,8 @@ class LsttApp:
                     messagebox.showerror("Download failed", dlg._error, parent=self.root)
                 continue
             selected = filedialog.askopenfilename(
-                parent=self.root, title="Choose a transcription model (.gguf)",
+                parent=self.root,
+                title="Choose a transcription model (.gguf)",
                 initialdir=str(target.parent),
                 filetypes=[("GGUF model", "*.gguf"), ("All files", "*.*")],
             )
@@ -746,16 +761,6 @@ class LsttApp:
             except Exception:
                 pass
 
-    # ---- state / tray helpers
-
-    @property
-    def tray(self) -> Tray | None:
-        return self._tray
-
-    @tray.setter
-    def tray(self, value: Tray | None) -> None:
-        self._tray = value
-
     def _refresh_tray(self) -> None:
         if self._tray is not None:
             self._tray.refresh()
@@ -768,13 +773,10 @@ class LsttApp:
         with self._lock:
             return self.state == IDLE and not self.settings_open and not self._closing
 
-    def _set_state(self, state: str, msg: str = "") -> None:
+    def _set_state(self, state: str) -> None:
         with self._lock:
             self.state = state
-            self.status_msg = msg
         self._refresh_tray()
-
-    # ---- global trigger
 
     def _start_trigger(self) -> None:
         with self._lock:
@@ -782,10 +784,13 @@ class LsttApp:
                 return
             cfg = self.config
         try:
-            trigger = TriggerListener(cfg.hotkey, cfg.mode,
-                                      on_start=self._trigger_start,
-                                      on_stop=self._trigger_stop,
-                                      on_cancel=self._trigger_cancel)
+            trigger = TriggerListener(
+                cfg.hotkey,
+                cfg.mode,
+                on_start=self._trigger_start,
+                on_stop=self._trigger_stop,
+                on_cancel=self._trigger_cancel,
+            )
             trigger.start()
         except Exception as exc:
             log.exception("could not start trigger listener")
@@ -808,7 +813,7 @@ class LsttApp:
         notify_msg = ""
         started = False
         with self._lock:
-            if (self._closing or self.settings_open or self.state != IDLE or self.engine is None):
+            if self._closing or self.settings_open or self.state != IDLE or self.engine is None:
                 return False
             if self.audio is None:
                 notify_msg = "Microphone unavailable — open Settings to choose one."
@@ -825,10 +830,8 @@ class LsttApp:
                     self._recording_gen += 1
                     now = time.monotonic()
                     self._next_preview_at = now + STREAM_PREVIEW_FIRST_S
-                    self._last_preview_text = ""
                     preview_enabled = self.config.stream_preview
                     self.state = RECORDING
-                    self.status_msg = ""
                     started = True
         if started:
             log.info("recording started")
@@ -881,8 +884,14 @@ class LsttApp:
             elif reason == "empty":
                 self.ui_queue.put(("notify", "No audio captured — check the microphone."))
             return
-        job = _Job(pcm=pcm, style=cfg.style, insert_mode=cfg.insert_mode,
-                   restore_clipboard=cfg.restore_clipboard, target_hwnd=target, audio_s=audio_s)
+        job = _Job(
+            pcm=pcm,
+            style=cfg.style,
+            insert_mode=cfg.insert_mode,
+            restore_clipboard=cfg.restore_clipboard,
+            target_hwnd=target,
+            audio_s=audio_s,
+        )
         with self._lock:
             if self._closing:
                 return
@@ -918,8 +927,6 @@ class LsttApp:
             trigger.reset()
         self._refresh_tray()
 
-    # ---- engine worker
-
     def _worker_main(self) -> None:
         model_path = resolve_model_path(self.config)
         try:
@@ -936,14 +943,17 @@ class LsttApp:
                 return
             self.engine = eng
             self.state = IDLE
-            self.status_msg = ""
         self._refresh_tray()
         self._start_trigger()
         try:
             while True:
                 with self._lock:
-                    preview_on = (not self._closing and self._capture_active and self.state == RECORDING
-                                  and self.config.stream_preview)
+                    preview_on = (
+                        not self._closing
+                        and self._capture_active
+                        and self.state == RECORDING
+                        and self.config.stream_preview
+                    )
                 try:
                     item = self.jobs.get(timeout=0.05 if preview_on else 0.25)
                 except queue.Empty:
@@ -989,7 +999,6 @@ class LsttApp:
                 return None
             self.engine = new_eng
             self.state = IDLE
-            self.status_msg = ""
         self._refresh_tray()
         self._start_trigger()
         return new_eng
@@ -997,8 +1006,7 @@ class LsttApp:
     def _maybe_preview(self, eng: engine_mod.Transcriber) -> None:
         """Experimental streaming preview: re-transcribe all audio captured so far."""
         with self._lock:
-            if (self._closing or self.state != RECORDING or not self._capture_active
-                    or self.audio is None):
+            if self._closing or self.state != RECORDING or not self._capture_active or self.audio is None:
                 return
             cfg = self.config
             if not cfg.stream_preview:
@@ -1018,8 +1026,9 @@ class LsttApp:
                     if self._capture_active and self._recording_gen == gen:
                         self._next_preview_at = time.monotonic() + 0.15
                 return
-            ok, reason = gate_decision(snap, enabled=cfg.energy_gate, threshold_dbfs=cfg.gate_dbfs,
-                                       min_seconds=STREAM_PREVIEW_MIN_AUDIO_S)
+            ok, reason = gate_decision(
+                snap, enabled=cfg.energy_gate, threshold_dbfs=cfg.gate_dbfs, min_seconds=STREAM_PREVIEW_MIN_AUDIO_S
+            )
             if not ok:
                 log.debug("preview skipped (%.2fs): %s", audio_s, reason)
                 return
@@ -1028,13 +1037,22 @@ class LsttApp:
             ms = (time.perf_counter() - t0) * 1000.0
             text = strip_repetition_loop(raw_text)
             with self._lock:
-                still = (not self._closing and self._capture_active
-                         and self._recording_gen == gen and self.state == RECORDING)
-                if still:
-                    self._last_preview_text = text
+                still = (
+                    not self._closing
+                    and self._capture_active
+                    and self._recording_gen == gen
+                    and self.state == RECORDING
+                )
             if still:
-                log.info("preview %.2fs audio in %.0f ms (mel %.0f, encode %.0f, decode %.0f), %d chars",
-                         audio_s, ms, timings.mel_ms, timings.encode_ms, timings.decode_ms, len(text))
+                log.info(
+                    "preview %.2fs audio in %.0f ms (mel %.0f, encode %.0f, decode %.0f), %d chars",
+                    audio_s,
+                    ms,
+                    timings.mel_ms,
+                    timings.encode_ms,
+                    timings.decode_ms,
+                    len(text),
+                )
                 self.ui_queue.put(("preview", text))
             else:
                 log.debug("preview %.2fs discarded (stale)", audio_s)
@@ -1063,8 +1081,15 @@ class LsttApp:
         text = strip_repetition_loop(raw_text)
         if text != raw_text:
             log.info("repetition guard collapsed %d -> %d chars", len(raw_text), len(text))
-        log.info("transcribed %.2fs audio in %.0f ms (mel %.0f, encode %.0f, decode %.0f), %d chars",
-                 job.audio_s, t_transcribe, timings.mel_ms, timings.encode_ms, timings.decode_ms, len(text))
+        log.info(
+            "transcribed %.2fs audio in %.0f ms (mel %.0f, encode %.0f, decode %.0f), %d chars",
+            job.audio_s,
+            t_transcribe,
+            timings.mel_ms,
+            timings.encode_ms,
+            timings.decode_ms,
+            len(text),
+        )
 
         outcome = "empty"
         if text:
@@ -1075,7 +1100,9 @@ class LsttApp:
                     copy_to_clipboard(text)
                 except Exception:
                     log.exception("copy_to_clipboard on focus change failed")
-                self.ui_queue.put(("notify", "Focus changed while transcribing — transcript copied to clipboard, not pasted."))
+                self.ui_queue.put(
+                    ("notify", "Focus changed while transcribing — transcript copied to clipboard, not pasted.")
+                )
             else:
                 try:
                     outcome = insert_text(text, mode=job.insert_mode, restore=job.restore_clipboard)
@@ -1086,17 +1113,16 @@ class LsttApp:
                         copy_to_clipboard(text)
                     except Exception:
                         log.exception("copy_to_clipboard fallback failed")
-                    self.ui_queue.put(("notify", f"Could not insert text ({exc}). Transcript copied to clipboard instead."))
+                    self.ui_queue.put(
+                        ("notify", f"Could not insert text ({exc}). Transcript copied to clipboard instead.")
+                    )
         total_ms = (time.perf_counter() - t0) * 1000.0
         log.info("insert outcome=%s, release-to-done %.0f ms", outcome, total_ms)
         with self._lock:
-            self.last_text = text
             self.last_outcome = outcome
             if not self._closing:
                 self.state = IDLE
         self._refresh_tray()
-
-    # ---- settings
 
     def _open_settings(self) -> None:
         with self._lock:
@@ -1155,7 +1181,7 @@ class LsttApp:
         self.config = new_cfg
         log.info("settings saved: %s", asdict(new_cfg))
         if resolve_model_path(new_cfg).resolve() != resolve_model_path(old).resolve():
-            self._set_state(WARMING, "Loading model…")
+            self._set_state(WARMING)
             self.jobs.put(_Reload(resolve_model_path(new_cfg), resolve_model_path(old), old))
         return True, ""
 
@@ -1173,8 +1199,6 @@ class LsttApp:
         self._refresh_tray()
         if prev:
             self.root.after(80, lambda: _restore_foreground(prev))
-
-    # ---- UI event pump (main thread)
 
     def _poll_ui(self) -> None:
         try:
@@ -1234,8 +1258,6 @@ class LsttApp:
                 log.exception("showing fatal error dialog failed")
             self.shutdown()
 
-
-# --------------------------------------------------------------------------- entry point
 
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -1319,7 +1341,7 @@ def _configure_logging() -> None:
         root.addHandler(sh)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main() -> int:
     _configure_logging()
     instance = _acquire_single_instance()
     if instance is None:
