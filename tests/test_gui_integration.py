@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from lstt import inject
-from lstt.app import IDLE, TRANSCRIBING, LsttApp, _Job
+from lstt.app import IDLE, RECORDING, TRANSCRIBING, LsttApp, PreviewOverlay, _Job
 from lstt.config import Config
 
 ENABLED = os.environ.get("LSTT_GUI_TESTS") == "1" and sys.platform == "win32"
@@ -192,6 +192,60 @@ class GuiIntegrationTests(unittest.TestCase):
         self.assertEqual(app.last_outcome, "focus-changed-copied")
         self.assertEqual(inject.clipboard_snapshot().text, "Do not paste this into the wrong window.")
         self.assertEqual(app.state, IDLE)
+
+    def test_preview_overlay_does_not_steal_foreground(self):
+        overlay = PreviewOverlay(self.root)
+        try:
+            self.root.update()
+            self.assertEqual(inject.get_foreground_window(), self.hwnd)
+            overlay.show()
+            overlay.set_text("Hello provisional preview " + "word " * 80)
+            self.root.update()
+            time.sleep(0.1)
+            self.root.update()
+            self.assertTrue(overlay.visible)
+            self.assertIn("Hello provisional preview", overlay.text)
+            self.assertEqual(inject.get_foreground_window(), self.hwnd,
+                             "showing the preview overlay must not take focus from the target app")
+            overlay.hide()
+            self.root.update()
+            self.assertFalse(overlay.visible)
+            self.assertEqual(inject.get_foreground_window(), self.hwnd)
+        finally:
+            overlay.dispose()
+
+    def test_maybe_preview_emits_provisional_text_and_is_throttled(self):
+        app = LsttApp(Config(stream_preview=True))
+        app.state = RECORDING
+        app._capture_active = True
+        app._recording_gen = 1
+        app._next_preview_at = 0.0
+
+        class FakeAudio:
+            def snapshot(self):
+                rng = np.random.default_rng(0)
+                return (rng.standard_normal(int(16000 * 1.2)) * 0.05).astype(np.float32)
+
+        class FakeEngine:
+            calls = 0
+
+            def transcribe(self, pcm, style):
+                self.calls += 1
+                assert style == "verbatim"
+                return "provisional text", SimpleNamespace(mel_ms=1.0, encode_ms=2.0, decode_ms=3.0)
+
+        app.audio = FakeAudio()
+        engine = FakeEngine()
+        app._maybe_preview(engine)
+        self.assertEqual(engine.calls, 1)
+        self.assertEqual(app.ui_queue.get_nowait(), ("preview", "provisional text"))
+        app._maybe_preview(engine)  # throttled until the next interval
+        self.assertEqual(engine.calls, 1)
+        app.state = IDLE
+        app._capture_active = False
+        app._next_preview_at = 0.0
+        app._maybe_preview(engine)
+        self.assertEqual(engine.calls, 1)
 
 
 if __name__ == "__main__":

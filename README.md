@@ -10,8 +10,9 @@ Indian-English dictation.
   engine written yet** — awaiting approval of the ranked plan in `docs/03_optimization_plan.md`.
 - **Desktop tray app MVP built** (`uv run lstt`): global shortcut/macro or mouse trigger → WASAPI mic
   → local Q8_0 on Vulkan (en, no timestamps) → paste/type at the current cursor, with hold/toggle
-  modes, settings dialog, energy gate, repetition guard and clipboard restore. See
-  [docs/04_desktop_app.md](docs/04_desktop_app.md).
+  modes, settings dialog, energy gate, repetition guard and clipboard restore. Optional experimental
+  **live preview overlay** during recording (`stream_preview`; snapshot re-transcription every ~0.9 s,
+  final paste still from the full clip). See [docs/04_desktop_app.md](docs/04_desktop_app.md).
 
 - [docs/01_findings.md](docs/01_findings.md) — hardware/Vulkan audit, GGUF + HF model inspection, runtime and community-GGUF audit
 - [docs/02_baseline.md](docs/02_baseline.md) — measured F16/Q8_0 Vulkan + CPU baselines, VRAM, accuracy, failure modes
@@ -23,7 +24,7 @@ Indian-English dictation.
 
 ```
 src/lstt/               desktop tray app + runtime wrapper (uv project)
-  app.py                tray + Tk settings + state machine + engine worker
+  app.py                tray + Tk settings + state machine + engine worker + preview overlay
   hotkeys.py            global keyboard/mouse trigger hooks, hold/toggle logic, shortcut capture
   audio.py              always-open WASAPI 16 kHz capture
   engine.py             local transcribe.dll Q8_0 Vulkan wrapper (en, no timestamps)
@@ -63,9 +64,9 @@ uv run python bench/analyze_baseline.py
 ```
 
 Tray menu: Settings… (shortcut capture incl. mouse side buttons, hold/toggle, verbatim/clean,
-paste/type, microphone, energy gate), Cancel recording, Quit. Config and log live under
-`%APPDATA%\lstt\`. See [docs/04_desktop_app.md](docs/04_desktop_app.md) for behavior, limits and the
-verification log.
+paste/type, microphone, energy gate, experimental live preview), Cancel recording, Quit. Config and
+log live under `%APPDATA%\lstt\`. See [docs/04_desktop_app.md](docs/04_desktop_app.md) for behavior,
+limits and the verification log.
 
 Model files, private recordings, raw results, and the prebuilt native runtime are gitignored — never
 commit `.m4a`, `.gguf`, `.dll`, or transcripts.

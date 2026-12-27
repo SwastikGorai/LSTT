@@ -79,6 +79,7 @@ class Transcriber:
         self.model = self._tcp.Model(str(model_path), backend="vulkan", device=dev)
         self.session = self.model.session()
         self.device = dev.name
+        self.Aborted = self._tcp.Aborted
 
     def warmup(self) -> float:
         """One short synthetic call so pipelines are created before the first dictation."""

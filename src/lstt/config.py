@@ -25,6 +25,7 @@ class Config:
     energy_gate: bool = True
     gate_dbfs: float = -60.0
     model_path: str = DEFAULT_MODEL_REL
+    stream_preview: bool = False
 
 
 def config_dir() -> Path:
@@ -65,7 +66,7 @@ def config_from_dict(data: dict) -> Config:
     ins = data.get("insert_mode")
     if isinstance(ins, str) and ins.lower() in INSERT_MODES:
         d.insert_mode = ins.lower()
-    for key in ("restore_clipboard", "energy_gate"):
+    for key in ("restore_clipboard", "energy_gate", "stream_preview"):
         val = data.get(key)
         if isinstance(val, bool):
             setattr(d, key, val)

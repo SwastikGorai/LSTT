@@ -1,8 +1,12 @@
 import json
 import math
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
@@ -276,7 +280,7 @@ class ConfigTests(unittest.TestCase):
             p = Path(td) / "config.json"
             cfg = Config(hotkey="f9", mode="toggle", style="clean", insert_mode="type",
                          restore_clipboard=False, mic="Windows WASAPI | Mic", energy_gate=False,
-                         gate_dbfs=-55.0)
+                         gate_dbfs=-55.0, stream_preview=True)
             save_config(cfg, p)
             self.assertEqual(load_config(p), cfg)
             self.assertNotIn("\r", p.read_text(encoding="utf-8"))
@@ -292,6 +296,7 @@ class ConfigTests(unittest.TestCase):
         cfg = config_from_dict({
             "hotkey": "ctrl+a+b", "mode": "sideways", "style": "clean", "insert_mode": "telepathy",
             "restore_clipboard": "yes", "energy_gate": False, "gate_dbfs": 12, "mic": 5,
+            "stream_preview": "yes",
         })
         self.assertEqual(cfg.hotkey, "ctrl+alt+space")
         self.assertEqual(cfg.mode, "hold")
@@ -301,6 +306,7 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(cfg.energy_gate)
         self.assertEqual(cfg.gate_dbfs, -60.0)
         self.assertEqual(cfg.mic, "")
+        self.assertFalse(cfg.stream_preview)
 
     def test_hotkey_is_canonicalized_on_load(self):
         cfg = config_from_dict({"hotkey": "Shift+Ctrl+F9"})
@@ -319,6 +325,88 @@ class WinStructTests(unittest.TestCase):
 
         self.assertEqual(inject.ctypes.sizeof(inject.INPUT), 40)
         self.assertEqual(inject.ctypes.sizeof(inject.KEYBDINPUT), 24)
+
+
+class PreviewCancelTests(unittest.TestCase):
+    """Stopping while a preview is in flight cancels it and still queues the final job."""
+
+    def test_stop_during_preview_cancels_preview_and_processes_final(self):
+        import lstt.app as app_mod
+
+        class _Aborted(Exception):
+            pass
+
+        class FakeAudio:
+            def start(self):
+                pass
+
+            def snapshot(self):
+                rng = np.random.default_rng(0)
+                return (rng.standard_normal(int(16000 * 1.2)) * 0.05).astype(np.float32)
+
+            def stop(self):
+                rng = np.random.default_rng(1)
+                return (rng.standard_normal(int(16000 * 1.2)) * 0.05).astype(np.float32)
+
+        class FakeEngine:
+            Aborted = _Aborted
+
+            def __init__(self):
+                self.cancel_evt = threading.Event()
+                self.preview_started = threading.Event()
+                self.calls = []
+
+            def transcribe(self, pcm, style="verbatim"):
+                self.cancel_evt.clear()
+                self.calls.append(len(pcm))
+                if len(self.calls) == 1:
+                    self.preview_started.set()
+                    deadline = time.time() + 3.0
+                    while time.time() < deadline:
+                        if self.cancel_evt.is_set():
+                            raise _Aborted("cancelled")
+                        time.sleep(0.01)
+                    raise AssertionError("preview was not cancelled")
+                return "Run the Docker build with Vulkan enabled.", SimpleNamespace(
+                    mel_ms=1.0, encode_ms=2.0, decode_ms=3.0)
+
+            def cancel(self):
+                self.cancel_evt.set()
+
+        app = app_mod.LsttApp(Config(stream_preview=True))
+        app.audio = FakeAudio()
+        app.engine = FakeEngine()
+        app.state = app_mod.IDLE
+        errors = []
+
+        def run_preview():
+            try:
+                app._maybe_preview(app.engine)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with mock.patch.object(app_mod, "get_foreground_window", return_value=777):
+            self.assertTrue(app._trigger_start())
+            app._next_preview_at = 0.0
+            t = threading.Thread(target=run_preview)
+            t.start()
+            self.assertTrue(app.engine.preview_started.wait(1.0))
+            app._trigger_stop()  # during the in-flight preview
+            t.join(2.0)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(app.state, app_mod.TRANSCRIBING)
+            self.assertFalse(app._preview_running)
+            self.assertEqual(len(app.engine.calls), 1)
+            job = app.jobs.get_nowait()
+            self.assertIsInstance(job, app_mod._Job)
+            with mock.patch.object(app_mod, "insert_text", return_value="pasted") as ins:
+                app._process_job(app.engine, job)
+            ins.assert_called_once()
+            self.assertEqual(ins.call_args.args[0], "Run the Docker build with Vulkan enabled.")
+            self.assertEqual(app.state, app_mod.IDLE)
+            self.assertEqual(app.last_outcome, "pasted")
+            self.assertEqual(len(app.engine.calls), 2)
 
 
 if __name__ == "__main__":

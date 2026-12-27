@@ -123,6 +123,112 @@ class Tray:
             log.exception("tray notification failed")
 
 
+# --------------------------------------------------------------------------- live preview overlay
+
+STREAM_PREVIEW_FIRST_S = 1.1
+STREAM_PREVIEW_INTERVAL_S = 0.9
+STREAM_PREVIEW_MIN_AUDIO_S = 1.0
+_STOP = object()
+
+
+class PreviewOverlay:
+    """Non-activating, topmost overlay showing provisional streaming text."""
+
+    WIDTH = 640
+
+    def __init__(self, root: tk.Misc):
+        self.win = tk.Toplevel(root)
+        self.win.withdraw()
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        try:
+            self.win.attributes("-alpha", 0.95)
+        except tk.TclError:
+            pass
+        self.win.configure(bg="#111827")
+        self.outer = tk.Frame(self.win, bg="#111827", padx=14, pady=10)
+        self.outer.pack(fill="both", expand=True)
+        tk.Label(self.outer, text="LIVE PREVIEW · EXPERIMENTAL", font=("Segoe UI", 8, "bold"),
+                 fg="#9ca3af", bg="#111827", anchor="w").pack(fill="x")
+        self.text_var = tk.StringVar(master=self.win, value="Listening…")
+        self.label = tk.Label(self.outer, textvariable=self.text_var, font=("Segoe UI", 11),
+                              fg="#f9fafb", bg="#111827", justify="left", anchor="w",
+                              wraplength=self.WIDTH - 34)
+        self.label.pack(fill="both", expand=True, pady=(4, 0))
+        self._visible = False
+        self._text = ""
+        self.win.update_idletasks()
+        self._make_no_activate()
+        self._place()
+
+    def _make_no_activate(self) -> None:
+        try:
+            hwnd = int(_user32.GetAncestor(ctypes.c_void_p(self.win.winfo_id()), 2) or 0)
+            if not hwnd:
+                return
+            ex = int(_user32.GetWindowLongPtrW(ctypes.c_void_p(hwnd), GWL_EXSTYLE))
+            _user32.SetWindowLongPtrW(ctypes.c_void_p(hwnd), GWL_EXSTYLE,
+                                      ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+        except Exception:
+            log.exception("could not set overlay no-activate style")
+
+    def _place(self) -> None:
+        try:
+            h = max(82, int(self.outer.winfo_reqheight()))
+            sw, sh = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
+            x = max(0, (sw - self.WIDTH) // 2)
+            y = max(0, sh - h - 72)
+            self.win.geometry(f"{self.WIDTH}x{h}+{x}+{y}")
+        except tk.TclError:
+            pass
+
+    @property
+    def visible(self) -> bool:
+        return self._visible
+
+    @property
+    def text(self) -> str:
+        return self._text
+
+    def set_text(self, text: str) -> None:
+        text = (text or "").strip()
+        if text == self._text:
+            return
+        self._text = text
+        shown = text if text else "Listening…"
+        if len(shown) > 600:
+            shown = "…" + shown[-599:]
+        self.text_var.set(shown)
+        if self._visible:
+            try:
+                self.win.update_idletasks()
+                self._place()
+            except tk.TclError:
+                pass
+
+    def show(self) -> None:
+        if self._visible:
+            return
+        self._visible = True
+        self.win.deiconify()
+
+    def hide(self) -> None:
+        if not self._visible:
+            return
+        self._visible = False
+        try:
+            self.win.withdraw()
+        except tk.TclError:
+            pass
+
+    def dispose(self) -> None:
+        self._visible = False
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+
 # --------------------------------------------------------------------------- settings dialog
 
 class SettingsDialog:
@@ -146,6 +252,7 @@ class SettingsDialog:
         self.mic_var = tk.StringVar(value=cfg.mic or "System default")
         self.gate_var = tk.BooleanVar(value=cfg.energy_gate)
         self.gate_db_var = tk.StringVar(value=f"{cfg.gate_dbfs:g}")
+        self.preview_var = tk.BooleanVar(value=cfg.stream_preview)
         self.hint_var = tk.StringVar(value=self._HINT)
 
         devices = ["System default", *devices]
@@ -224,8 +331,19 @@ class SettingsDialog:
         ttk.Label(audio, text="A clip whose loudest 20 ms frame is below the threshold is not transcribed.",
                   foreground="#555555").grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
+        exp = ttk.LabelFrame(outer, text="Experimental", padding=10)
+        exp.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        ttk.Checkbutton(exp, text="Live preview while recording", variable=self.preview_var).grid(
+            row=0, column=0, sticky="w")
+        ttk.Label(
+            exp,
+            text="Re-transcribes the whole clip every ~0.9 s and shows provisional text in a no-focus "
+                 "overlay. The final transcript is still produced from the full clip and pasted on release.",
+            wraplength=400, foreground="#555555",
+        ).grid(row=1, column=0, sticky="w", pady=(4, 0))
+
         buttons = ttk.Frame(outer)
-        buttons.grid(row=3, column=0, sticky="e", pady=(4, 0))
+        buttons.grid(row=4, column=0, sticky="e", pady=(4, 0))
         ttk.Button(buttons, text="Cancel", command=self.cancel).pack(side="left", padx=(0, 8))
         ttk.Button(buttons, text="Save", command=self.save).pack(side="left")
 
@@ -308,6 +426,7 @@ class SettingsDialog:
             mic=mic,
             energy_gate=bool(self.gate_var.get()),
             gate_dbfs=gate_db,
+            stream_preview=bool(self.preview_var.get()),
         )
         ok, err = self.app.apply_settings(new_cfg)
         if not ok:
@@ -377,6 +496,12 @@ class LsttApp:
         self.last_text = ""
         self.last_outcome = ""
         self._worker: threading.Thread | None = None
+        self.overlay: PreviewOverlay | None = None
+        self._capture_active = False
+        self._recording_gen = 0
+        self._next_preview_at = 0.0
+        self._preview_running = False
+        self._last_preview_text = ""
 
     # ---- lifecycle
 
@@ -384,6 +509,11 @@ class LsttApp:
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.report_callback_exception = self._tk_exception
+        try:
+            self.overlay = PreviewOverlay(self.root)
+        except Exception:
+            log.exception("creating preview overlay failed")
+            self.overlay = None
         self._tray = Tray(self)
         self._tray.start()
         try:
@@ -406,6 +536,9 @@ class LsttApp:
         self._shutdown_done = True
         with self._lock:
             self._closing = True
+            self._capture_active = False
+            self._recording_gen += 1
+            self._next_preview_at = 0.0
         log.info("shutting down")
         self._stop_trigger()
         if self.dialog is not None:
@@ -414,6 +547,11 @@ class LsttApp:
             except Exception:
                 log.exception("disposing settings dialog failed")
             self.dialog = None
+        if self.overlay is not None:
+            try:
+                self.overlay.dispose()
+            except Exception:
+                log.exception("disposing preview overlay failed")
         if self.audio is not None:
             try:
                 self.audio.close()
@@ -422,7 +560,7 @@ class LsttApp:
         eng = self.engine
         if eng is not None:
             eng.cancel()
-        self.jobs.put(None)
+        self.jobs.put(_STOP)
         if self._tray is not None:
             self._tray.stop()
         if self.root is not None:
@@ -507,22 +645,56 @@ class LsttApp:
                     notify_msg = f"Microphone capture failed: {exc}"
                 else:
                     self._record_target = target
+                    self._capture_active = True
+                    self._recording_gen += 1
+                    now = time.monotonic()
+                    self._next_preview_at = now + STREAM_PREVIEW_FIRST_S
+                    self._last_preview_text = ""
+                    preview_enabled = self.config.stream_preview
                     self.state = RECORDING
                     self.status_msg = ""
                     started = True
         if started:
+            log.info("recording started")
             self._refresh_tray()
+            if preview_enabled:
+                self.ui_queue.put(("preview_show", None))
         elif notify_msg:
             self.ui_queue.put(("notify", notify_msg))
         return started
+
+    def _invalidate_capture_locked(self) -> bool:
+        """Invalidate in-flight previews; returns True if a preview compute is running."""
+        self._capture_active = False
+        self._recording_gen += 1
+        self._next_preview_at = 0.0
+        return self._preview_running
+
+    def _cancel_preview_compute(self) -> None:
+        """Abort the current preview without blocking the keyboard hook thread."""
+        eng = self.engine
+        if eng is None:
+            return
+
+        def cancel():
+            try:
+                eng.cancel()
+            except Exception:
+                log.exception("canceling preview compute failed")
+
+        threading.Thread(target=cancel, name="lstt-preview-cancel", daemon=True).start()
 
     def _trigger_stop(self) -> None:
         with self._lock:
             if self.state != RECORDING or self.audio is None:
                 return
+            cancel_preview = self._invalidate_capture_locked()
             pcm = self.audio.stop()
             cfg = self.config
             target = self._record_target
+        self.ui_queue.put(("preview_hide", None))
+        if cancel_preview:
+            self._cancel_preview_compute()
         audio_s = len(pcm) / 16000.0
         ok, reason = gate_decision(pcm, enabled=cfg.energy_gate, threshold_dbfs=cfg.gate_dbfs)
         if not ok:
@@ -546,18 +718,26 @@ class LsttApp:
         with self._lock:
             if self.state != RECORDING or self.audio is None:
                 return
+            cancel_preview = self._invalidate_capture_locked()
             self.audio.cancel()
             self.state = IDLE
+        self.ui_queue.put(("preview_hide", None))
+        if cancel_preview:
+            self._cancel_preview_compute()
         self._refresh_tray()
 
     def _cancel_recording_external(self) -> None:
         with self._lock:
             if self.state != RECORDING:
                 return
+            cancel_preview = self._invalidate_capture_locked()
             if self.audio is not None:
                 self.audio.cancel()
             trigger = self._trigger
             self.state = IDLE
+        self.ui_queue.put(("preview_hide", None))
+        if cancel_preview:
+            self._cancel_preview_compute()
         if trigger is not None:
             trigger.reset()
         self._refresh_tray()
@@ -585,12 +765,72 @@ class LsttApp:
         self._start_trigger()
         try:
             while True:
-                job = self.jobs.get()
-                if job is None:
+                with self._lock:
+                    preview_on = (not self._closing and self._capture_active and self.state == RECORDING
+                                  and self.config.stream_preview)
+                try:
+                    item = self.jobs.get(timeout=0.05 if preview_on else 0.25)
+                except queue.Empty:
+                    self._maybe_preview(eng)
+                    continue
+                if item is _STOP:
                     break
-                self._process_job(eng, job)
+                self._process_job(eng, item)
         finally:
             eng.close()
+
+    def _maybe_preview(self, eng: engine_mod.Transcriber) -> None:
+        """Experimental streaming preview: re-transcribe all audio captured so far."""
+        with self._lock:
+            if (self._closing or self.state != RECORDING or not self._capture_active
+                    or self.audio is None):
+                return
+            cfg = self.config
+            if not cfg.stream_preview:
+                return
+            now = time.monotonic()
+            if now < self._next_preview_at:
+                return
+            gen = self._recording_gen
+            audio = self.audio
+            self._next_preview_at = now + STREAM_PREVIEW_INTERVAL_S
+            self._preview_running = True
+        try:
+            snap = audio.snapshot()
+            audio_s = len(snap) / 16000.0
+            if audio_s < STREAM_PREVIEW_MIN_AUDIO_S:
+                with self._lock:
+                    if self._capture_active and self._recording_gen == gen:
+                        self._next_preview_at = time.monotonic() + 0.15
+                return
+            ok, reason = gate_decision(snap, enabled=cfg.energy_gate, threshold_dbfs=cfg.gate_dbfs,
+                                       min_seconds=STREAM_PREVIEW_MIN_AUDIO_S)
+            if not ok:
+                log.debug("preview skipped (%.2fs): %s", audio_s, reason)
+                return
+            t0 = time.perf_counter()
+            raw_text, timings = eng.transcribe(snap, cfg.style)
+            ms = (time.perf_counter() - t0) * 1000.0
+            text = strip_repetition_loop(raw_text)
+            with self._lock:
+                still = (not self._closing and self._capture_active
+                         and self._recording_gen == gen and self.state == RECORDING)
+                if still:
+                    self._last_preview_text = text
+            if still:
+                log.info("preview %.2fs audio in %.0f ms (mel %.0f, encode %.0f, decode %.0f), %d chars",
+                         audio_s, ms, timings.mel_ms, timings.encode_ms, timings.decode_ms, len(text))
+                self.ui_queue.put(("preview", text))
+            else:
+                log.debug("preview %.2fs discarded (stale)", audio_s)
+        except Exception as exc:
+            if isinstance(exc, getattr(eng, "Aborted", ())):
+                log.debug("preview aborted by final transcription")
+            elif not self._closing:
+                log.warning("preview failed: %s", exc)
+        finally:
+            with self._lock:
+                self._preview_running = False
 
     def _process_job(self, eng: engine_mod.Transcriber, job: _Job) -> None:
         t0 = time.perf_counter()
@@ -747,6 +987,16 @@ class LsttApp:
         elif kind == "capture_done":
             if self.dialog is not None:
                 self.dialog.on_capture(payload)
+        elif kind == "preview_show":
+            if self.overlay is not None and self.state == RECORDING:
+                self.overlay.set_text("")
+                self.overlay.show()
+        elif kind == "preview":
+            if self.overlay is not None and self.overlay.visible and self.state == RECORDING:
+                self.overlay.set_text(str(payload))
+        elif kind == "preview_hide":
+            if self.overlay is not None:
+                self.overlay.hide()
         elif kind == "fatal":
             log.error("fatal startup error: %s", payload)
             try:
@@ -774,6 +1024,16 @@ _user32.GetClassNameW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_in
 _user32.GetClassNameW.restype = ctypes.c_int
 _user32.IsWindow.argtypes = (ctypes.c_void_p,)
 _user32.IsWindow.restype = ctypes.c_bool
+_user32.GetAncestor.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+_user32.GetAncestor.restype = ctypes.c_void_p
+_user32.GetWindowLongPtrW.argtypes = (ctypes.c_void_p, ctypes.c_int)
+_user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+_user32.SetWindowLongPtrW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t)
+_user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+
+GWL_EXSTYLE = -20
+WS_EX_NOACTIVATE = 0x08000000
+WS_EX_TOOLWINDOW = 0x00000080
 
 
 def _restore_foreground(hwnd: int) -> None:

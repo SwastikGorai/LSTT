@@ -44,6 +44,43 @@ with Python. No SPIR-V compiler / CMake / Vulkan SDK / large download was needed
 7. **Idle** — state returns to Ready after insertion/restore. Triggers pressed while transcribing
    are swallowed and ignored (no queue); press again once the tray shows Ready.
 
+## Experimental live preview (streaming-like)
+
+The Cohere model has no native streaming (`capabilities.supports_streaming == False`; `Session.stream()`
+raises `NotImplementedByModel`), so this is **not** token streaming. Enable **Settings → Experimental →
+Live preview while recording** (`stream_preview: true`, default off). While recording:
+
+- At ~1.1 s after recording starts (and then every ~0.9 s) the worker takes a snapshot of all audio
+  captured so far and re-transcribes the whole prefix (same Q8_0 session, `language="en"`,
+  `timestamps="none"`, selected style, energy gate applied to the snapshot, repetition guard applied).
+- Provisional text is shown in a small **non-activating topmost overlay** at the bottom-center of the
+  primary screen (label "LIVE PREVIEW · EXPERIMENTAL"; last 600 characters; "Listening…" until text).
+  The overlay is created with `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`; it never takes foreground focus.
+  Nothing is inserted at the cursor from previews.
+- On release/toggle-stop, the overlay hides and any in-flight preview is cancelled via the runtime's
+  thread-safe `session.cancel()` (`Aborted`). The authoritative final transcription of the complete
+  clip runs and is pasted/typed at the cursor exactly as in batch mode, with the same parity checks.
+- Previews are provisional and may revise their tail — there is no stable-prefix auto-commit mode
+  (Option B was not built).
+
+Measured preview cost (local RX 5500M, Q8_0, Vulkan0, `Recording.wav` prefixes, two warm runs each;
+stored in gitignored `results/stream_preview_probe.json`):
+
+| Snapshot | Median wall | Encode (2 runs) | Decode (2 runs) | Output chars |
+|---:|---:|---:|---:|---:|
+| 1.1 s | 49.8 ms | 38.1 / 39.3 ms | 9.8 / 7.3 ms | 0 |
+| 2.0 s | 55.9 ms | 42.4 / 41.5 ms | 12.6 / 10.7 ms | 10 |
+| 5.0 s | 99.1 ms | 59.4 / 55.3 ms | 39.4 / 38.3 ms | 65 |
+| 10.0 s | 150.2 ms | 76.9 / 74.0 ms | 67.6 / 66.4 ms | 111 |
+| 20.0 s | 281.5 ms | 116.4 / 114.9 ms | 151.4 / 150.3 ms | 212 |
+| 30.0 s | 411.1 ms | 175.4 / 172.7 ms | 233.0 / 217.7 ms | 328 |
+| 34.82 s | 452.1 ms | 174.7 / 172.4 ms | 254.0 / 257.6 ms | 378 |
+
+So previews add ~50 ms of GPU work per call on a short clip up to ~450 ms near 35 s; they run inline
+in the single worker between final jobs. Release during a preview cancels it; worst case (cancel
+arriving just before the native call clears its flag) the final waits for that one preview to finish
+— up to ~0.45 s on a 35 s dictation.
+
 ## Run
 
 Prerequisites (already true in this repo's private folders, all gitignored):
@@ -58,8 +95,8 @@ uv run lstt
 - Tray icon colors: grey = warming, blue = ready, red = recording, amber = transcribing.
 - Left/right-click tray menu: **Settings…**, **Cancel recording**, **Quit**.
 - Settings dialog: shortcut capture, hold/toggle, verbatim/clean, paste/type, restore-clipboard,
-  microphone picker, energy gate + threshold. Saving applies immediately (hotkey listener restarts,
-  microphone stream reopens if changed).
+  microphone picker, energy gate + threshold, experimental live-preview checkbox. Saving applies
+  immediately (hotkey listener restarts, microphone stream reopens if changed).
 - Logs: `%APPDATA%\lstt\lstt.log` (rotated at 1 MB, one backup). Native runtime messages are routed
   to the same log; transcripts are **not** written to the log (only lengths/timings).
 - Config: `%APPDATA%\lstt\config.json` (created on first Settings save). `LSTT_CONFIG_DIR` overrides
@@ -78,6 +115,7 @@ uv run lstt
 | `energy_gate` | `true` | |
 | `gate_dbfs` | `-60.0` | Loudest 20 ms frame RMS threshold |
 | `model_path` | `models/cohere-nano/cohere-transcribe-2.0-nano-Q8_0.gguf` | Relative to repo root, or absolute |
+| `stream_preview` | `false` | Experimental live preview overlay while recording (see section above); final paste unchanged |
 
 External macros (Logitech/Stream Deck/AHK/Windows mouse software) work by emitting the configured
 trigger: use **toggle** mode if the macro only sends a tap; some tools can send key-down/up for hold
@@ -86,14 +124,22 @@ by the trigger hooks, so a hotkey that collides with typed characters or Ctrl+V 
 
 ## Verification done locally (2026-12-27)
 
-- `uv run python -m unittest discover -s tests` → **34 tests, OK (5 GUI skipped)**.
-- `$env:LSTT_GUI_TESTS='1'; uv run python -m unittest tests.test_gui_integration -v` → **5/5 OK**
+- `uv run python -m unittest discover -s tests` → **37 tests, OK (7 GUI skipped)** (includes new
+  preview scheduling/throttling/cancellation test).
+- `$env:LSTT_GUI_TESTS='1'; uv run python -m unittest tests.test_gui_integration -v` → **7/7 OK**
   (paste round-trip with Unicode + newline + clipboard restore; type mode clipboard untouched; rich
-  clipboard typed and preserved; `_process_job` paste path; focus-changed protection).
+  clipboard typed and preserved; `_process_job` paste path; focus-changed protection; preview
+  overlay does not steal foreground from the focused test window; preview scheduling/throttling).
 - Engine parity through the app path (`Transcriber` + repetition guard) vs Phase-2 Q8_0 baseline:
-  **8/8** cells (4 recordings × verbatim/clean) byte-identical. Sample warm calls: 4.67 s clip
-  93.5 ms (enc 53.3 / dec 35.0), 34.82 s clip 472.7 ms (enc 170.9 / dec 275.9); warmup first call
-  341 ms after 362 ms load on a warm driver cache.
+  **8/8** cells (4 recordings × verbatim/clean) byte-identical after the preview changes. Sample warm
+  calls: 4.67 s clip 96.5 ms (enc 56.1 / dec 34.8), 34.82 s clip 452.5 ms (enc 172.4 / dec 255.7).
+- Cancellation check on the real runtime: cancelling an in-flight 9.15 s transcribe raised `Aborted`
+  at ~83 ms after start (cancel requested at 25 ms); the next full call was byte-identical (122 chars,
+  152.6 ms total).
+- Experimental preview harness (real Q8_0 engine + real mic via in-process driver, insertion stubbed
+  so nothing could be pasted into the user's foreground window): overlay shown while recording and
+  hidden after; previews at 1.12 s / 2.03 s / 2.95 s audio took 52 / 57 / 69 ms; release at 3.26 s
+  transcribed in 66 ms and returned to idle in 0.11 s (ambient audio, no speech → empty text).
 - Real hook tests with a focused Tk window and synthetic non-magic `SendInput` events (external
   macro style): keyboard `f24` hold started/stopped and was suppressed from a second observer hook;
   mouse `x1` hold started/stopped and was suppressed; injected events carrying LSTT's magic were
@@ -124,7 +170,11 @@ by the trigger hooks, so a hotkey that collides with typed characters or Ctrl+V 
 - **Focus check is strict**: if the target window loses foreground while transcribing (even briefly),
   the transcript is copied to the clipboard instead of pasted.
 - Pressing the hotkey while the tray shows Warming/Transcribing is swallowed and ignored.
-- No launch-on-login, installer, code signing, overlay, or auto-update yet. The custom fused
-  encoder/persistent decoder engine is still awaiting approval (see `docs/03_optimization_plan.md`).
+- Live preview is experimental: prose is provisional and can change between snapshots; the overlay
+  shows only the last 600 characters, sits on the primary monitor (fixed bottom-center), and topmost
+  windows may be hidden behind exclusive-fullscreen apps. The first preview waits ~1.1 s after
+  recording starts, so very short push-to-talk clips show no preview text.
+- No launch-on-login, installer, code signing, or auto-update yet. The custom fused encoder/persistent
+  decoder engine is still awaiting approval (see `docs/03_optimization_plan.md`).
 - English only (`language="en"`), no word timestamps, stock Q8_0 GGUF unchanged (timestamp heads
   still resident, 51.3 MiB — dropped only in the future custom engine).

@@ -132,6 +132,14 @@ class AudioCapture:
             self._chunks = []
             self._recording = True
 
+    def snapshot(self) -> np.ndarray:
+        """Copy of everything buffered in the current recording so far (does not clear)."""
+        with self._lock:
+            chunks = list(self._chunks)
+        if not chunks:
+            return np.empty(0, dtype=np.float32)
+        return np.concatenate(chunks).astype(np.float32, copy=False)
+
     def stop(self) -> np.ndarray:
         with self._lock:
             self._recording = False
