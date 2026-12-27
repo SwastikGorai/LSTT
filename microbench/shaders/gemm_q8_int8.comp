@@ -1,0 +1,123 @@
+#version 450
+// C[M,N] = A[M,K] (Q8_0) * B[N,K]^T (Q8_0), integer 4x8 dot product (int32 block dot, f32 scaling).
+// Tiled 64x64 per workgroup (16x16 threads, 4x4/thread), K-tile = one 32-element block.
+// Blocks use the packed-16 view { f16 d; int16 qs[16]; } (same 34-byte stride as Q8_0).
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : enable
+
+struct block_q8_0_p16 {
+    float16_t d;
+    int16_t qs[16];
+};
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer A { block_q8_0_p16 a[]; };
+layout(std430, binding = 1) readonly buffer B { block_q8_0_p16 b[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+layout(push_constant) uniform PC { uint M; uint N; uint K; };
+
+shared int sA[64][9];
+shared int sB[64][9];
+shared float sAd[64];
+shared float sBd[64];
+
+int pack_word(int16_t lo, int16_t hi) {
+    const uint u = (uint(int(lo)) & 0xFFFFu) | ((uint(int(hi)) & 0xFFFFu) << 16);
+    return int(u);
+}
+
+void main() {
+    const uint tx = gl_LocalInvocationID.x;
+    const uint ty = gl_LocalInvocationID.y;
+    const uint tid = ty * 16u + tx;
+    const uint wgN = gl_WorkGroupID.x * 64u;
+    const uint wgM = gl_WorkGroupID.y * 64u;
+    const uint nblocks = K >> 5;
+
+    float acc[4][4];
+    [[unroll]] for (int i = 0; i < 4; ++i)
+        [[unroll]] for (int j = 0; j < 4; ++j)
+            acc[i][j] = 0.0;
+
+    const uint r = tid / 4u;
+    const uint p = tid & 3u;          // 4 threads per row, 2 packed words each
+    const uint w = p * 2u;            // shared word slot
+    const uint q = p * 4u;            // first int16 of the 32-byte qs block
+    const uint gm = wgM + r;
+    const uint gn = wgN + r;
+
+    for (uint kt = 0; kt < K; kt += 32u) {
+        const uint blk = kt >> 5;
+        if (gm < M) {
+            const block_q8_0_p16 blkA = a[gm * nblocks + blk];
+            sA[r][w] = pack_word(blkA.qs[q], blkA.qs[q + 1u]);
+            sA[r][w + 1u] = pack_word(blkA.qs[q + 2u], blkA.qs[q + 3u]);
+            if (p == 0u) sAd[r] = float(blkA.d);
+        } else {
+            sA[r][w] = 0;
+            sA[r][w + 1u] = 0;
+            if (p == 0u) sAd[r] = 0.0;
+        }
+        if (gn < N) {
+            const block_q8_0_p16 blkB = b[gn * nblocks + blk];
+            sB[r][w] = pack_word(blkB.qs[q], blkB.qs[q + 1u]);
+            sB[r][w + 1u] = pack_word(blkB.qs[q + 2u], blkB.qs[q + 3u]);
+            if (p == 0u) sBd[r] = float(blkB.d);
+        } else {
+            sB[r][w] = 0;
+            sB[r][w + 1u] = 0;
+            if (p == 0u) sBd[r] = 0.0;
+        }
+        barrier();
+
+        int it[4][4];
+        [[unroll]] for (int i = 0; i < 4; ++i)
+            [[unroll]] for (int j = 0; j < 4; ++j)
+                it[i][j] = 0;
+        [[unroll]] for (uint kg = 0; kg < 8u; ++kg) {
+            const int a0 = sA[ty * 4u + 0u][kg];
+            const int a1 = sA[ty * 4u + 1u][kg];
+            const int a2 = sA[ty * 4u + 2u][kg];
+            const int a3 = sA[ty * 4u + 3u][kg];
+            const int b0 = sB[tx * 4u + 0u][kg];
+            const int b1 = sB[tx * 4u + 1u][kg];
+            const int b2 = sB[tx * 4u + 2u][kg];
+            const int b3 = sB[tx * 4u + 3u][kg];
+            it[0][0] += dotPacked4x8EXT(a0, b0);
+            it[0][1] += dotPacked4x8EXT(a0, b1);
+            it[0][2] += dotPacked4x8EXT(a0, b2);
+            it[0][3] += dotPacked4x8EXT(a0, b3);
+            it[1][0] += dotPacked4x8EXT(a1, b0);
+            it[1][1] += dotPacked4x8EXT(a1, b1);
+            it[1][2] += dotPacked4x8EXT(a1, b2);
+            it[1][3] += dotPacked4x8EXT(a1, b3);
+            it[2][0] += dotPacked4x8EXT(a2, b0);
+            it[2][1] += dotPacked4x8EXT(a2, b1);
+            it[2][2] += dotPacked4x8EXT(a2, b2);
+            it[2][3] += dotPacked4x8EXT(a2, b3);
+            it[3][0] += dotPacked4x8EXT(a3, b0);
+            it[3][1] += dotPacked4x8EXT(a3, b1);
+            it[3][2] += dotPacked4x8EXT(a3, b2);
+            it[3][3] += dotPacked4x8EXT(a3, b3);
+        }
+        [[unroll]] for (uint i = 0; i < 4u; ++i) {
+            [[unroll]] for (uint j = 0; j < 4u; ++j) {
+                acc[i][j] += float(it[i][j]) * sAd[ty * 4u + i] * sBd[tx * 4u + j];
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint i = 0; i < 4u; ++i) {
+        const uint m = wgM + ty * 4u + i;
+        if (m < M) {
+            [[unroll]] for (uint j = 0; j < 4u; ++j) {
+                const uint n = wgN + tx * 4u + j;
+                if (n < N) c[m * N + n] = acc[i][j];
+            }
+        }
+    }
+}

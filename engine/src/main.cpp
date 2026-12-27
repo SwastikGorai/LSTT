@@ -1,0 +1,998 @@
+// ok so what's in here: my own encoder+decoder for cohere-transcribe-2.0-nano, raw vulkan compute,
+// no stock runtime / ggml at inference time. why: wanted the encoder + decoder under my control so i can
+// tune everything for my rx 5500m (4gb, gfx1012, 22 cus, int8 dot yes, f16 packed fma actually slower).
+//
+// what changed over the rounds (m1 -> m3), all on the rx 5500m:
+//   m1: ported the encoder + mel frontend, checked against stock runtime tensor dumps.
+//   m2: added the 4-layer gqa decoder, greedy argmax loop and tokenizer -> 12/12 transcripts same as stock.
+//   m3: tuned for this exact gpu:
+//        - decoder step graph recorded once, token/pos via a mapped params buffer, packed qkv + gate||up,
+//          argmax read straight from mapped mem (no extra submit)
+//        - split-key cross attn, vec4 attention tiling, per-head norm/rope workgroups, subgroup reductions
+//          in gemv/rmsnorm (the 64 wide subgroup + 1 barrier thing was a big win)
+//        - encoder linears now Q8xQ8 int8-dot (quant_q8 + gemm_q8a), quantize once per shared input;
+//          --f32-gemm keeps the old f32-activation path as fallback / for parity debugging
+//   measured: 4.67s clip ~58 ms (target <=60 ok), 34.8s clip ~259 ms (target <=250 is ~4% off); stock 126 / 576 ms.
+//   400 heldout clips (monsoon + svarah): wer same as stock (4.25% / 12.33%), 397/400 raw transcripts identical.
+// flags: --decode runs the lm loop, --style clean|verbatim, --ref <dir> checks encoder tensors vs dumps,
+//        --profile prints per-op gpu ms, --runs N repeats encode, --device picks the vulkan device.
+// note: only nano geometry is hardcoded below (d=768, 24 enc layers, 4 dec layers, enc hd 96, dec hd 128),
+// single utterance <= ~41s (T <= 512), english only, no timestamp heads, no long-form chunking.
+// M1 custom encoder: cohere-transcribe-2.0-nano Q8_0 encoder on Vulkan compute, with
+// parity checks against transcribe.cpp reference dumps (TRANSCRIBE_DUMP_DIR / full level).
+//
+// Usage:
+//   engine.exe --model <gguf> --wav <16k mono s16 wav> [--ref <dump_dir>] [--shaders <dir>]
+//              [--device 5500M] [--runs N] [--tol X]
+//
+// Scope: single-utterance encoder only (no decoder, no timestamp heads, no long-form chunking).
+// Weights: GGUF Q8_0 for linear layers, F32 for convs/norms/biases/BN; f32 activations throughout
+// (matches the stock runtime's precision regime).
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "gguf.h"
+#include "mel.h"
+#include "tokenizer.h"
+#include "vk.h"
+
+struct PC {
+    uint32_t v[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+};
+
+static uint32_t fbits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
+static uint32_t divup(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+
+static int sub_stage(int l) { return l <= 0 ? 0 : (l - 1) / 2 + 1; }
+static int sub_len(int l) {
+    for (int i = 0; i < 3; ++i) l = sub_stage(l);
+    return l;
+}
+
+static std::vector<float> load_wav16k(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot open wav " + path);
+    std::vector<uint8_t> d((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (d.size() < 44 || std::memcmp(d.data(), "RIFF", 4) || std::memcmp(d.data() + 8, "WAVE", 4))
+        throw std::runtime_error("not a wav");
+    uint16_t fmt = 0, ch = 0, bits = 0;
+    uint32_t rate = 0, data_off = 0, data_len = 0;
+    for (size_t p = 12; p + 8 <= d.size();) {
+        uint32_t len;
+        std::memcpy(&len, d.data() + p + 4, 4);
+        if (!std::memcmp(d.data() + p, "fmt ", 4)) {
+            std::memcpy(&fmt, d.data() + p + 8, 2);
+            std::memcpy(&ch, d.data() + p + 10, 2);
+            std::memcpy(&rate, d.data() + p + 12, 4);
+            std::memcpy(&bits, d.data() + p + 22, 2);
+        } else if (!std::memcmp(d.data() + p, "data", 4)) {
+            data_off = uint32_t(p + 8);
+            data_len = len;
+            break;
+        }
+        p += 8 + len + (len & 1);
+    }
+    if (fmt != 1 || ch != 1 || rate != 16000 || bits != 16 || !data_off)
+        throw std::runtime_error("wav must be 16 kHz mono s16 PCM");
+    const size_t n = data_len / 2;
+    std::vector<float> pcm(n);
+    for (size_t i = 0; i < n; ++i) {
+        int16_t s;
+        std::memcpy(&s, d.data() + data_off + 2 * i, 2);
+        pcm[i] = float(s) / 32768.0f;
+    }
+    return pcm;
+}
+
+// arena of all weights (raw GGUF tensor bytes + computed BN alpha/beta + q/k norms)
+static Gguf g_gguf;
+static std::vector<uint8_t> g_arena;
+static std::map<std::string, Bind> g_wt;
+
+static Bind add_tensor(VkCtx& ctx, const std::string& name) {
+    const auto& t = g_gguf.find(name);
+    while (g_arena.size() % 256) g_arena.push_back(0);
+    Bind b{nullptr, g_arena.size(), t.nbytes};
+    const uint8_t* p = g_gguf.ptr(t);
+    g_arena.insert(g_arena.end(), p, p + t.nbytes);
+    g_wt[name] = b;
+    (void)ctx;
+    return b;
+}
+static const Bind& W(const std::string& name) {
+    auto it = g_wt.find(name);
+    if (it == g_wt.end()) throw std::runtime_error("missing weight " + name);
+    return it->second;
+}
+
+static void append_f32(const std::string& name, const std::vector<float>& v) {
+    while (g_arena.size() % 256) g_arena.push_back(0);
+    Bind b{nullptr, g_arena.size(), v.size() * 4};
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(v.data());
+    g_arena.insert(g_arena.end(), p, p + v.size() * 4);
+    g_wt[name] = b;
+}
+
+static const float* gguf_f32(const std::string& name, size_t expect_count) {
+    const auto& t = g_gguf.find(name);
+    if (t.type != 0 || t.nbytes != expect_count * 4) throw std::runtime_error("bad f32 tensor " + name);
+    return reinterpret_cast<const float*>(g_gguf.ptr(t));
+}
+
+struct RefCompare {
+    std::string dir;
+    // Pass criterion: relative L2 error <= tol. Default 0.15 sits above the control envelope of
+    // stock CPU-backend vs stock Vulkan-backend on the same dumps (rel_l2 ~0.02-0.08 on deep layers,
+    // ~0.04 on enc.final); mel / early layers stay at 1e-6..1e-3.
+    double tol = 0.15;
+    int checked = 0, failed = 0;
+    void run(const std::string& name, const float* got, size_t count) {
+        if (dir.empty()) return;
+        std::string path = dir + "/" + name + ".f32";
+        std::ifstream f(path, std::ios::binary);
+        if (!f) {
+            std::printf("[ref] %-28s MISSING\n", name.c_str());
+            return;
+        }
+        std::vector<float> ref(count);
+        if (!f.read(reinterpret_cast<char*>(ref.data()), std::streamsize(count * 4))) {
+            std::printf("[ref] %-28s SHORT FILE\n", name.c_str());
+            ++failed;
+            return;
+        }
+        double max_abs = 0.0, sum_abs = 0.0, ref_max = 0.0, diff_sq = 0.0, ref_sq = 0.0;
+        for (size_t i = 0; i < count; ++i) {
+            const double a = got[i], b = ref[i], d = std::fabs(a - b);
+            max_abs = std::max(max_abs, d);
+            sum_abs += d;
+            ref_max = std::max(ref_max, std::fabs(b));
+            diff_sq += (a - b) * (a - b);
+            ref_sq += b * b;
+        }
+        const double rel = std::sqrt(diff_sq / (ref_sq + 1e-30));
+        const bool ok = rel <= tol;
+        ++checked;
+        if (!ok) ++failed;
+        std::printf("[ref] %-28s max_abs=%.3e mean_abs=%.3e rel_l2=%.3e ref_max=%.2f %s\n", name.c_str(), max_abs,
+                    sum_abs / double(count), std::sqrt(diff_sq / (ref_sq + 1e-30)), ref_max,
+                    ok ? "ok" : "FAIL");
+    }
+};
+
+static void rope_tables(float theta, int d, int n_pos, std::vector<float>& out) {
+    const int half = d / 2;
+    std::vector<float> inv(half);
+    for (int i = 0; i < half; ++i) {
+        const float e = float(2 * i) / float(d);
+        const float p = float(std::pow(double(theta), double(e)));
+        inv[i] = 1.0f / p;
+    }
+    out.assign(size_t(2) * n_pos * d, 0.0f);
+    for (int t = 0; t < n_pos; ++t) {
+        const float pos = float(t);
+        for (int i = 0; i < half; ++i) {
+            const float f = pos * inv[i];
+            const float cv = float(std::cos(double(f)));
+            const float sv = float(std::sin(double(f)));
+            out[size_t(t) * d + i] = cv;
+            out[size_t(t) * d + i + half] = cv;
+            out[size_t(n_pos) * d + size_t(t) * d + i] = sv;
+            out[size_t(n_pos) * d + size_t(t) * d + i + half] = sv;
+        }
+    }
+}
+
+struct DebugBlock {
+    Buf f1norm, f1sw, f1out, anorm, aout, cnorm, cout, f2norm, f2sw, f2out, out;
+};
+
+int main(int argc, char** argv) {
+    try {
+        std::string model, wav, refDir, shaderDir = "engine/build/shaders", device = "5500M";
+        double tol = 0.15;
+        int runs = 3;
+        bool prof = false, decode = false, f32gemm = false;
+        std::string style = "verbatim";
+        for (int i = 1; i < argc;) {
+            const std::string k = argv[i];
+            if (k == "--profile") {
+                prof = true;
+                ++i;
+                continue;
+            }
+            if (k == "--decode") {
+                decode = true;
+                ++i;
+                continue;
+            }
+            if (k == "--f32-gemm") {
+                f32gemm = true;
+                ++i;
+                continue;
+            }
+            const std::string v = argv[i + 1];
+            if (k == "--model") model = v;
+            else if (k == "--wav") wav = v;
+            else if (k == "--ref") refDir = v;
+            else if (k == "--shaders") shaderDir = v;
+            else if (k == "--device") device = v;
+            else if (k == "--runs") runs = std::stoi(v);
+            else if (k == "--tol") tol = std::stod(v);
+            else if (k == "--style") style = v;
+            else throw std::runtime_error("unknown arg " + k);
+            i += 2;
+        }
+        if (model.empty() || wav.empty()) throw std::runtime_error("need --model and --wav");
+        const double EPS = double(2.441406243836042e-10f);  // hp.enc_rms_eps (f32 promoted)
+        const float EF = float(2.441406243836042e-10f);
+        const int D = 768, FF = 2304, NL = 24, NH = 8, HD = 96, CSUB = 256;
+
+        VkCtx ctx;
+        ctx.init(shaderDir, device);
+        ctx.profile = prof;
+        std::printf("device: %s\n", ctx.devName.c_str());
+
+        g_gguf.load(model);
+        // ---- load weights into host arena ----
+        add_tensor(ctx, "enc.pre_encode.conv.0.weight");
+        add_tensor(ctx, "enc.pre_encode.conv.0.bias");
+        add_tensor(ctx, "enc.pre_encode.conv.2.weight");
+        add_tensor(ctx, "enc.pre_encode.conv.2.bias");
+        add_tensor(ctx, "enc.pre_encode.conv.3.weight");
+        add_tensor(ctx, "enc.pre_encode.conv.3.bias");
+        add_tensor(ctx, "enc.pre_encode.conv.5.weight");
+        add_tensor(ctx, "enc.pre_encode.conv.5.bias");
+        add_tensor(ctx, "enc.pre_encode.conv.6.weight");
+        add_tensor(ctx, "enc.pre_encode.conv.6.bias");
+        add_tensor(ctx, "enc.pre_encode.out.weight");
+        add_tensor(ctx, "enc.pre_encode.out.bias");
+        for (int i = 0; i < NL; ++i) {
+            const std::string b = "enc.blocks." + std::to_string(i) + ".";
+            for (const char* s : {"ff1.gate_proj.weight", "ff1.gate_proj.bias", "ff1.up_proj.weight",
+                                  "ff1.up_proj.bias", "ff1.down_proj.weight", "ff1.down_proj.bias",
+                                  "ff2.gate_proj.weight", "ff2.gate_proj.bias", "ff2.up_proj.weight",
+                                  "ff2.up_proj.bias", "ff2.down_proj.weight", "ff2.down_proj.bias",
+                                  "norm_ff1.weight", "norm_ff2.weight", "norm_attn.weight", "norm_conv.weight",
+                                  "attn.linear_q.weight", "attn.linear_k.weight", "attn.linear_v.weight",
+                                  "attn.linear_out.weight", "attn.linear_out.bias", "attn.q_norm.weight",
+                                  "attn.k_norm.weight", "conv.pointwise1.weight", "conv.pointwise1.bias",
+                                  "conv.depthwise.weight", "conv.depthwise.bias", "conv.pointwise2.weight",
+                                  "conv.pointwise2.bias", "conv.bn.weight", "conv.bn.bias", "conv.bn.running_mean",
+                                  "conv.bn.running_var"}) {
+                add_tensor(ctx, b + s);
+            }
+        }
+        add_tensor(ctx, "enc.final_norm.weight");
+        add_tensor(ctx, "enc_dec_proj.weight");
+        // computed per-block buffers: BN alpha/beta [2*D] and q/k norm weights [2*HD]
+        const double bn_eps = double(9.999999747378752e-06f);
+        for (int i = 0; i < NL; ++i) {
+            const std::string b = "enc.blocks." + std::to_string(i) + ".";
+            const float* gamma = gguf_f32(b + "conv.bn.weight", D);
+            const float* beta = gguf_f32(b + "conv.bn.bias", D);
+            const float* mean = gguf_f32(b + "conv.bn.running_mean", D);
+            const float* var = gguf_f32(b + "conv.bn.running_var", D);
+            std::vector<float> bn(size_t(2) * D);
+            for (int c = 0; c < D; ++c) {
+                const double alpha = double(gamma[c]) / std::sqrt(double(var[c]) + bn_eps);
+                bn[c] = float(alpha);
+                bn[D + c] = float(double(beta[c]) - double(mean[c]) * alpha);
+            }
+            append_f32("bn." + std::to_string(i), bn);
+            const float* qn = gguf_f32(b + "attn.q_norm.weight", HD);
+            const float* kn = gguf_f32(b + "attn.k_norm.weight", HD);
+            std::vector<float> norms(size_t(2) * HD);
+            std::memcpy(norms.data(), qn, HD * 4);
+            std::memcpy(norms.data() + HD, kn, HD * 4);
+            append_f32("qn." + std::to_string(i), norms);
+        }
+        if (decode) {
+            add_tensor(ctx, "dec.embed.token.weight");
+            add_tensor(ctx, "dec.final_norm.weight");
+            for (int l = 0; l < 4; ++l) {
+                const std::string b = "dec.blocks." + std::to_string(l) + ".";
+                for (const char* s : {"norm_self.weight", "self_attn.q.weight", "self_attn.k.weight",
+                                      "self_attn.v.weight", "self_attn.out.weight", "self_attn.q_norm.weight",
+                                      "self_attn.k_norm.weight", "norm_cross.weight", "cross_attn.q.weight",
+                                      "cross_attn.k.weight", "cross_attn.v.weight", "cross_attn.out.weight",
+                                      "cross_attn.q_norm.weight", "cross_attn.k_norm.weight", "norm_ff.weight",
+                                      "ffn.gate_proj.weight", "ffn.up_proj.weight", "ffn.down_proj.weight"}) {
+                    add_tensor(ctx, b + s);
+                }
+            }
+            // packed per-token projections: q||k||v (2048 rows) and gate||up (6144 rows)
+            auto pack_tensors = [&](const std::string& name, const std::vector<std::string>& srcs) {
+                while (g_arena.size() % 256) g_arena.push_back(0);
+                Bind b{nullptr, g_arena.size(), 0};
+                for (const auto& nm : srcs) {
+                    const auto& t = g_gguf.find(nm);
+                    const uint8_t* p = g_gguf.ptr(t);
+                    g_arena.insert(g_arena.end(), p, p + t.nbytes);
+                    b.range += t.nbytes;
+                }
+                g_wt[name] = b;
+            };
+            for (int l = 0; l < 4; ++l) {
+                const std::string b = "dec.blocks." + std::to_string(l) + ".";
+                pack_tensors("decpack." + std::to_string(l) + ".self_qkv",
+                             {b + "self_attn.q.weight", b + "self_attn.k.weight", b + "self_attn.v.weight"});
+                pack_tensors("decpack." + std::to_string(l) + ".ff_gu",
+                             {b + "ffn.gate_proj.weight", b + "ffn.up_proj.weight"});
+            }
+        }
+        Buf arena = ctx.makeBuf(g_arena.size());
+        ctx.upload(arena, g_arena.data(), g_arena.size());
+        for (auto& kv : g_wt) kv.second.b = &arena;
+        std::printf("weights arena: %.1f MiB\n", double(g_arena.size()) / (1024.0 * 1024.0));
+        g_arena.clear();
+        g_arena.shrink_to_fit();
+
+        // ---- wav + mel ----
+        const std::vector<float> pcm = load_wav16k(wav);
+        std::vector<float> mel;
+        int T_mel = 0;
+        MelFrontend melFb;
+        melFb.compute(pcm.data(), pcm.size(), mel, T_mel);
+        const int L = int(pcm.size() / 160);
+        const int T = sub_len(T_mel), T_valid = sub_len(L);
+        const int T0 = sub_stage(T_mel), T1 = sub_stage(T0), T2 = sub_stage(T1);
+        const int v0 = sub_stage(L), v1 = sub_stage(v0), v2 = sub_stage(v1);
+        std::printf("samples=%zu T_mel=%d L=%d | T=%d T_valid=%d | stages T0=%d T1=%d T2=%d valid=%d,%d,%d\n",
+                    pcm.size(), T_mel, L, T, T_valid, T0, T1, T2, v0, v1, v2);
+        if (T != T2 || T_valid != v2) throw std::runtime_error("subsample dim mismatch");
+        if (T > 512) throw std::runtime_error("T > 512 not supported (attention shared memory)");
+
+        RefCompare ref;
+        ref.dir = refDir;
+        ref.tol = tol;
+        if (!refDir.empty()) ref.run("enc.mel.in", mel.data(), size_t(128) * T_mel);
+
+        // ---- activations & uploads ----
+        auto sz = [](size_t floats) { return floats * 4; };
+        Buf melT = ctx.makeBuf(sz(size_t(T_mel) * 128));
+        Buf subA = ctx.makeBuf(sz(size_t(T0) * 64 * CSUB));
+        Buf subB = ctx.makeBuf(sz(size_t(T1) * 32 * CSUB));
+        Buf preFlat = ctx.makeBuf(sz(size_t(T) * 4096));
+        Buf preEnc = ctx.makeBuf(sz(size_t(T) * D));
+        Buf qA = ctx.makeBuf(size_t(T) * 128 * 34 + 64);  // quantized activation blocks (max K=4096)
+        const size_t szD = sz(size_t(T) * D);
+        const size_t szFF = sz(size_t(T) * FF);
+        Buf x = ctx.makeBuf(szD), h = ctx.makeBuf(szD), tmp = ctx.makeBuf(szD);
+        Buf qin = ctx.makeBuf(szD), kin = ctx.makeBuf(szD), vin = ctx.makeBuf(szD);
+        Buf qo = ctx.makeBuf(szD), ko = ctx.makeBuf(szD), vo = ctx.makeBuf(szD);
+        Buf attnO = ctx.makeBuf(szD);
+        Buf gate = ctx.makeBuf(szFF), up = ctx.makeBuf(szFF), sw = ctx.makeBuf(szFF);
+        Buf c1 = ctx.makeBuf(sz(size_t(T) * 2 * D));
+        Buf c2 = ctx.makeBuf(szD), c3 = ctx.makeBuf(szD);
+        Buf fin = ctx.makeBuf(szD), encDec = ctx.makeBuf(sz(size_t(T) * 1024));
+
+        std::map<int, DebugBlock> dbg;
+        Buf dbgPre, dbgFinal, dbgEncDec;
+        const int dbgBlocks[] = {0, 8, 18, 23};
+        if (!refDir.empty()) {
+            dbgPre = ctx.makeBuf(szD);
+            dbgFinal = ctx.makeBuf(szD);
+            dbgEncDec = ctx.makeBuf(sz(size_t(T) * 1024));
+        }
+        for (int bi : dbgBlocks) {
+            if (refDir.empty()) break;
+            DebugBlock d;
+            d.f1norm = ctx.makeBuf(szD);
+            d.f1sw = ctx.makeBuf(szFF);
+            d.f1out = ctx.makeBuf(szD);
+            d.anorm = ctx.makeBuf(szD);
+            d.aout = ctx.makeBuf(szD);
+            d.cnorm = ctx.makeBuf(szD);
+            d.cout = ctx.makeBuf(szD);
+            d.f2norm = ctx.makeBuf(szD);
+            d.f2sw = ctx.makeBuf(szFF);
+            d.f2out = ctx.makeBuf(szD);
+            d.out = ctx.makeBuf(szD);
+            dbg[bi] = d;
+        }
+
+        // host -> device inputs
+        std::vector<float> melT_h(size_t(T_mel) * 128);
+        for (int f = 0; f < 128; ++f)
+            for (int t = 0; t < T_mel; ++t) melT_h[size_t(t) * 128 + f] = mel[size_t(f) * T_mel + t];
+        ctx.upload(melT, melT_h.data(), melT_h.size() * 4);
+        std::vector<float> rope;
+        rope_tables(10000.0f, HD, T, rope);
+        Buf ropeBuf = ctx.makeBuf(rope.size() * 4);
+        ctx.upload(ropeBuf, rope.data(), rope.size() * 4);
+
+        // ---- record the encoder command buffer ----
+        ctx.beginRecord();
+        auto do_copy = [&](const Buf& src, const Buf& dst, size_t bytes) {
+            if (refDir.empty()) return;
+            ctx.copyBuf(src, 0, dst, 0, bytes);
+        };
+        auto linear_q8_f32 = [&](const Buf& A, const std::string& wname, const std::string& bname, const Buf& Cout,
+                                 uint32_t M, uint32_t N, uint32_t K) {
+            PC pc;
+            pc.v[0] = M;
+            pc.v[1] = N;
+            pc.v[2] = K;
+            pc.v[3] = bname.empty() ? 0u : 1u;
+            std::vector<Bind> binds = {Bind{&A, 0, 0}, W(wname), Bind{&Cout, 0, 0},
+                                       bname.empty() ? W(wname) : W(bname)};
+            ctx.dispatch("linear_q8", binds, pc.v, 16, divup(N, 64), divup(M, 64), 1);
+        };
+        auto linear_q8 = [&](const Buf& A, const std::string& wname, const std::string& bname, const Buf& Cout,
+                             uint32_t M, uint32_t N, uint32_t K) {
+            if (f32gemm) {
+                linear_q8_f32(A, wname, bname, Cout, M, N, K);
+                return;
+            }
+            // M3 path: quantize activations to Q8_0, then int8-dot GEMM (dotPacked4x8EXT)
+            PC qp;
+            qp.v[0] = M;
+            qp.v[1] = K;
+            ctx.dispatch("quant_q8", {Bind{&A, 0, 0}, Bind{&qA, 0, 0}}, qp.v, 8,
+                         divup(M * (K >> 5), 8), 1, 1);
+            PC pc;
+            pc.v[0] = M;
+            pc.v[1] = N;
+            pc.v[2] = K;
+            pc.v[3] = bname.empty() ? 0u : 1u;
+            ctx.dispatch("gemm_q8a",
+                         {Bind{&qA, 0, 0}, W(wname), Bind{&Cout, 0, 0}, bname.empty() ? W(wname) : W(bname)}, pc.v, 16,
+                         divup(N, 64), divup(M, 64), 1);
+        };
+        auto quant_act = [&](const Buf& A, uint32_t M, uint32_t K) {
+            PC qp;
+            qp.v[0] = M;
+            qp.v[1] = K;
+            ctx.dispatch("quant_q8", {Bind{&A, 0, 0}, Bind{&qA, 0, 0}}, qp.v, 8, divup(M * (K >> 5), 8), 1, 1);
+        };
+        auto linear_q8_pre = [&](const Buf& A, const std::string& wname, const std::string& bname, const Buf& Cout,
+                                 uint32_t M, uint32_t N, uint32_t K) {
+            if (f32gemm) {
+                linear_q8_f32(A, wname, bname, Cout, M, N, K);
+                return;
+            }
+            PC pc;
+            pc.v[0] = M;
+            pc.v[1] = N;
+            pc.v[2] = K;
+            pc.v[3] = bname.empty() ? 0u : 1u;
+            ctx.dispatch("gemm_q8a",
+                         {Bind{&qA, 0, 0}, W(wname), Bind{&Cout, 0, 0}, bname.empty() ? W(wname) : W(bname)}, pc.v, 16,
+                         divup(N, 64), divup(M, 64), 1);
+        };
+        auto linear_f32 = [&](const Buf& A, const std::string& wname, const std::string& bname, const Buf& Cout,
+                              uint32_t M, uint32_t N, uint32_t K) {
+            PC pc;
+            pc.v[0] = M;
+            pc.v[1] = N;
+            pc.v[2] = K;
+            pc.v[3] = 1u;
+            ctx.dispatch("linear_f32", {Bind{&A, 0, 0}, W(wname), Bind{&Cout, 0, 0}, W(bname)}, pc.v, 16, divup(N, 64),
+                         divup(M, 64), 1);
+        };
+        auto rmsnorm = [&](const Buf& X, const std::string& wname, const Buf& Y, uint32_t M, uint32_t C) {
+            PC pc;
+            pc.v[0] = M;
+            pc.v[1] = C;
+            pc.v[2] = fbits(EF);
+            ctx.dispatch("rmsnorm", {Bind{&X, 0, 0}, W(wname), Bind{&Y, 0, 0}}, pc.v, 12, M, 1, 1);
+        };
+        auto swiglu = [&](const Buf& G, const Buf& U, const Buf& Out, uint32_t count) {
+            PC pc;
+            pc.v[0] = count;
+            ctx.dispatch("swiglu", {Bind{&G, 0, 0}, Bind{&U, 0, 0}, Bind{&Out, 0, 0}}, pc.v, 4, divup(count, 256), 1, 1);
+        };
+        auto residual = [&](const Buf& X, const Buf& Y, uint32_t count, float scale) {
+            PC pc;
+            pc.v[0] = count;
+            pc.v[1] = fbits(scale);
+            ctx.dispatch("residual", {Bind{&X, 0, 0}, Bind{&Y, 0, 0}}, pc.v, 8, divup(count, 256), 1, 1);
+        };
+
+        // ---- pre-encode / subsampling ----
+        {
+            const uint32_t total0 = uint32_t(T0) * 64u * CSUB;
+            PC pc;
+            pc.v[0] = T_mel;
+            pc.v[1] = 128;
+            pc.v[2] = T0;
+            pc.v[3] = 64;
+            pc.v[4] = v0;
+            pc.v[5] = CSUB;
+            ctx.dispatch("conv0", {Bind{&melT, 0, 0}, W("enc.pre_encode.conv.0.weight"),
+                                   W("enc.pre_encode.conv.0.bias"), Bind{&subA, 0, 0}},
+                         pc.v, 24, divup(total0, 256), 1, 1);
+            // dw stage 0: subA -> subB
+            const uint32_t total1 = uint32_t(T1) * 32u * CSUB;
+            PC pcd;
+            pcd.v[0] = T0;
+            pcd.v[1] = 64;
+            pcd.v[2] = T1;
+            pcd.v[3] = 32;
+            pcd.v[4] = v1;
+            pcd.v[5] = CSUB;
+            ctx.dispatch("dwconv2d", {Bind{&subA, 0, 0}, W("enc.pre_encode.conv.2.weight"),
+                                      W("enc.pre_encode.conv.2.bias"), Bind{&subB, 0, 0}},
+                         pcd.v, 24, divup(total1, 256), 1, 1);
+            linear_f32(subB, "enc.pre_encode.conv.3.weight", "enc.pre_encode.conv.3.bias", subA, uint32_t(T1) * 32, 256,
+                       256);
+            {
+                PC p;
+                p.v[0] = total1;
+                p.v[1] = 32 * CSUB;
+                p.v[2] = v1;
+                ctx.dispatch("mask_silu", {Bind{&subA, 0, 0}, Bind{&subB, 0, 0}}, p.v, 12, divup(total1, 256), 1, 1);
+            }
+            // dw stage 1: subB -> subA
+            const uint32_t total2 = uint32_t(T) * 16u * CSUB;
+            PC pcd2;
+            pcd2.v[0] = T1;
+            pcd2.v[1] = 32;
+            pcd2.v[2] = T;
+            pcd2.v[3] = 16;
+            pcd2.v[4] = v2;
+            pcd2.v[5] = CSUB;
+            ctx.dispatch("dwconv2d", {Bind{&subB, 0, 0}, W("enc.pre_encode.conv.5.weight"),
+                                      W("enc.pre_encode.conv.5.bias"), Bind{&subA, 0, 0}},
+                         pcd2.v, 24, divup(total2, 256), 1, 1);
+            linear_f32(subA, "enc.pre_encode.conv.6.weight", "enc.pre_encode.conv.6.bias", subB, uint32_t(T) * 16, 256,
+                       256);
+            {
+                PC p;
+                p.v[0] = total2;
+                p.v[1] = 16 * CSUB;
+                p.v[2] = v2;
+                ctx.dispatch("mask_silu", {Bind{&subB, 0, 0}, Bind{&subA, 0, 0}}, p.v, 12, divup(total2, 256), 1, 1);
+            }
+            {
+                PC p;
+                p.v[0] = T;
+                p.v[1] = 16;
+                p.v[2] = CSUB;
+                ctx.dispatch("reorder", {Bind{&subA, 0, 0}, Bind{&preFlat, 0, 0}}, p.v, 12, divup(total2, 256), 1, 1);
+            }
+            linear_q8(preFlat, "enc.pre_encode.out.weight", "enc.pre_encode.out.bias", preEnc, T, D,
+                      4096);
+        }
+        ctx.copyBuf(preEnc, 0, x, 0, szD);
+        do_copy(preEnc, dbgPre, szD);
+
+        // ---- 24 encoder blocks ----
+        const float kq_scale = float(std::pow(double(HD), -0.5));
+        for (int il = 0; il < NL; ++il) {
+            const std::string b = "enc.blocks." + std::to_string(il) + ".";
+            DebugBlock* d = (!refDir.empty() && dbg.count(il)) ? &dbg[il] : nullptr;
+            // FF1
+            rmsnorm(x, b + "norm_ff1.weight", h, T, D);
+            if (d) do_copy(h, d->f1norm, szD);
+            if (!f32gemm) quant_act(h, T, D);
+            linear_q8_pre(h, b + "ff1.gate_proj.weight", b + "ff1.gate_proj.bias", gate, T, FF, D);
+            linear_q8_pre(h, b + "ff1.up_proj.weight", b + "ff1.up_proj.bias", up, T, FF, D);
+            swiglu(gate, up, sw, uint32_t(T) * FF);
+            if (d) do_copy(sw, d->f1sw, szFF);
+            if (!f32gemm) quant_act(sw, T, FF);
+            linear_q8_pre(sw, b + "ff1.down_proj.weight", b + "ff1.down_proj.bias", tmp, T, D, FF);
+            if (d) do_copy(tmp, d->f1out, szD);
+            residual(x, tmp, uint32_t(T) * D, 0.5f);
+            // attention
+            rmsnorm(x, b + "norm_attn.weight", h, T, D);
+            if (d) do_copy(h, d->anorm, szD);
+            if (!f32gemm) quant_act(h, T, D);
+            linear_q8_pre(h, b + "attn.linear_q.weight", "", qin, T, D, D);
+            linear_q8_pre(h, b + "attn.linear_k.weight", "", kin, T, D, D);
+            linear_q8_pre(h, b + "attn.linear_v.weight", "", vin, T, D, D);
+            {
+                PC p;
+                p.v[0] = T;
+                p.v[1] = NH;
+                p.v[2] = HD;
+                p.v[3] = fbits(EF);
+                ctx.dispatch("qk_norm_rope",
+                             {Bind{&qin, 0, 0}, Bind{&kin, 0, 0}, Bind{&vin, 0, 0}, Bind{&qo, 0, 0}, Bind{&ko, 0, 0},
+                              Bind{&vo, 0, 0}, W("qn." + std::to_string(il)), Bind{&ropeBuf, 0, 0}},
+                             p.v, 16, NH, T, 1);
+            }
+            {
+                PC p;
+                p.v[0] = T;
+                p.v[1] = T_valid;
+                p.v[2] = NH;
+                p.v[3] = HD;
+                p.v[4] = fbits(kq_scale);
+                ctx.dispatch("attn", {Bind{&qo, 0, 0}, Bind{&ko, 0, 0}, Bind{&vo, 0, 0}, Bind{&attnO, 0, 0}}, p.v, 20, NH, divup(T, 16), 1);
+            }
+            linear_q8(attnO, b + "attn.linear_out.weight", b + "attn.linear_out.bias", tmp, T, D, D);
+            if (d) do_copy(tmp, d->aout, szD);
+            residual(x, tmp, uint32_t(T) * D, 1.0f);
+            // conv module
+            rmsnorm(x, b + "norm_conv.weight", h, T, D);
+            if (d) do_copy(h, d->cnorm, szD);
+            if (!f32gemm) quant_act(h, T, D);
+            linear_q8_pre(h, b + "conv.pointwise1.weight", b + "conv.pointwise1.bias", c1, T, 2 * D, D);
+            {
+                PC p;
+                p.v[0] = T;
+                p.v[1] = D;
+                p.v[2] = T_valid;
+                ctx.dispatch("glu_mask", {Bind{&c1, 0, 0}, Bind{&c2, 0, 0}}, p.v, 12, divup(uint32_t(T) * D, 256), 1, 1);
+            }
+            {
+                PC p;
+                p.v[0] = T;
+                p.v[1] = D;
+                ctx.dispatch("dwconv1d",
+                             {Bind{&c2, 0, 0}, W(b + "conv.depthwise.weight"), W(b + "conv.depthwise.bias"),
+                              W("bn." + std::to_string(il)), Bind{&c3, 0, 0}},
+                             p.v, 8, divup(uint32_t(T) * D, 256), 1, 1);
+            }
+            linear_q8(c3, b + "conv.pointwise2.weight", b + "conv.pointwise2.bias", tmp, T, D, D);
+            if (d) do_copy(tmp, d->cout, szD);
+            residual(x, tmp, uint32_t(T) * D, 1.0f);
+            // FF2
+            rmsnorm(x, b + "norm_ff2.weight", h, T, D);
+            if (d) do_copy(h, d->f2norm, szD);
+            if (!f32gemm) quant_act(h, T, D);
+            linear_q8_pre(h, b + "ff2.gate_proj.weight", b + "ff2.gate_proj.bias", gate, T, FF, D);
+            linear_q8_pre(h, b + "ff2.up_proj.weight", b + "ff2.up_proj.bias", up, T, FF, D);
+            swiglu(gate, up, sw, uint32_t(T) * FF);
+            if (d) do_copy(sw, d->f2sw, szFF);
+            if (!f32gemm) quant_act(sw, T, FF);
+            linear_q8_pre(sw, b + "ff2.down_proj.weight", b + "ff2.down_proj.bias", tmp, T, D, FF);
+            if (d) do_copy(tmp, d->f2out, szD);
+            residual(x, tmp, uint32_t(T) * D, 0.5f);
+            if (d) do_copy(x, d->out, szD);
+        }
+        // final norm + encoder->decoder projection
+        rmsnorm(x, "enc.final_norm.weight", fin, T, D);
+        do_copy(fin, dbgFinal, szD);
+        linear_q8(fin, "enc_dec_proj.weight", "", encDec, T, 1024, D);
+        do_copy(encDec, dbgEncDec, sz(size_t(T) * 1024));
+        ctx.endRecord();
+
+        // ---- run + timing ----
+        ctx.submit();  // warmup
+        std::vector<double> gm, hm;
+        for (int i = 0; i < runs; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            ctx.submit();
+            const auto t1 = std::chrono::steady_clock::now();
+            gm.push_back(ctx.lastGpuMs());
+            hm.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+        std::sort(gm.begin(), gm.end());
+        std::sort(hm.begin(), hm.end());
+        std::printf("encode: gpu_median=%.3f ms host_median=%.3f ms (runs=%d, T=%d)\n", gm[gm.size() / 2],
+                    hm[hm.size() / 2], runs, T);
+        if (prof && ctx.qidx) {
+            const auto ts = ctx.readTs(ctx.qidx);
+            std::map<std::string, std::pair<double, int>> agg;
+            for (uint32_t i = 0; i < ctx.qidx / 2; ++i) {
+                auto& a = agg[ctx.profNames[i]];
+                a.first += ts[2 * i + 1] - ts[2 * i];
+                a.second += 1;
+            }
+            std::vector<std::pair<double, std::string>> rows;
+            double total = 0;
+            for (const auto& kv : agg) {
+                total += kv.second.first;
+                rows.push_back({kv.second.first, kv.first + " x" + std::to_string(kv.second.second)});
+            }
+            std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.first > b.first; });
+            std::printf("profile (sum %.2f ms):\n", total);
+            for (size_t i = 0; i < rows.size() && i < 12; ++i)
+                std::printf("  %-24s %8.2f ms\n", rows[i].second.c_str(), rows[i].first);
+        }
+
+        // ---- parity checks vs reference dumps ----
+        if (!refDir.empty()) {
+            auto dlCheck = [&](const Buf& b, const std::string& name, size_t count) {
+                std::vector<float> host(count);
+                ctx.download(b, host.data(), count * 4);
+                ref.run(name, host.data(), count);
+            };
+            dlCheck(preEnc, "enc.pre_encode.out", size_t(T) * D);
+            for (int bi : dbgBlocks) {
+                const DebugBlock& d = dbg[bi];
+                const std::string p = "enc.block." + std::to_string(bi) + ".";
+                dlCheck(d.f1norm, p + "ff1.norm", size_t(T) * D);
+                dlCheck(d.f1sw, p + "ff1.swiglu", size_t(T) * FF);
+                dlCheck(d.f1out, p + "ff1.out", size_t(T) * D);
+                dlCheck(d.anorm, p + "attn.norm", size_t(T) * D);
+                dlCheck(d.aout, p + "attn.out", size_t(T) * D);
+                dlCheck(d.cnorm, p + "conv.norm", size_t(T) * D);
+                dlCheck(d.cout, p + "conv.out", size_t(T) * D);
+                dlCheck(d.f2norm, p + "ff2.norm", size_t(T) * D);
+                dlCheck(d.f2sw, p + "ff2.swiglu", size_t(T) * FF);
+                dlCheck(d.f2out, p + "ff2.out", size_t(T) * D);
+                dlCheck(d.out, p + "out", size_t(T) * D);
+            }
+            dlCheck(fin, "enc.final", size_t(T) * D);
+            dlCheck(encDec, "enc_dec_proj.out", size_t(T) * 1024);
+            std::printf("parity: %d/%d tensors within tol=%.3g\n", ref.checked - ref.failed, ref.checked, tol);
+            if (ref.failed) return 1;
+        }
+
+        // ================= M2: decoder + greedy loop + tokenizer =================
+        if (decode) {
+            Tokenizer tk;
+            tk.pieces = g_gguf.tok_tokens;
+            tk.types = g_gguf.tok_types;
+            tk.eos = g_gguf.eos_id;
+            if (tk.pieces.size() != 16384 || tk.types.size() != 16384)
+                throw std::runtime_error("tokenizer missing/short in GGUF");
+            auto find_str = [](const std::vector<std::string>& v, const std::string& s) {
+                for (size_t i = 0; i < v.size(); ++i)
+                    if (v[i] == s) return int(i);
+                return -1;
+            };
+            const int si = find_str(g_gguf.prompt_styles, style);
+            const int li = find_str(g_gguf.prompt_languages, "en");
+            if (si < 0 || li < 0 || g_gguf.prompt_prefix.empty() || size_t(si) >= g_gguf.prompt_style_ids.size() ||
+                size_t(li) >= g_gguf.prompt_lang_ids.size())
+                throw std::runtime_error("prompt metadata missing in GGUF (style=" + style + ")");
+            std::vector<int32_t> prompt = g_gguf.prompt_prefix;
+            prompt.push_back(g_gguf.prompt_style_ids[size_t(si)]);
+            prompt.push_back(g_gguf.prompt_lang_ids[size_t(li)]);
+            const int cap = g_gguf.max_length > 0 ? g_gguf.max_length : 512;
+
+            const int decH = 8, decHkv = 4, decHd = 128, decD = 1024, decFF = 3072, vocab = 16384;
+            const float kq_dec_scale = float(std::pow(double(decHd), -0.5));
+            auto bsz = [](size_t floats) { return floats * 4; };
+            const int npos = std::max(cap, 512);
+            std::vector<float> decRopeH;
+            rope_tables(10000.0f, decHd, npos, decRopeH);
+            Buf decRope = ctx.makeBuf(bsz(decRopeH.size()));
+            ctx.upload(decRope, decRopeH.data(), bsz(decRopeH.size()));
+
+            // cross-attention K/V caches derived from the encoder output (T rows, first T_valid used)
+            const size_t crossLayer = size_t(decH) * T * decHd;
+            Buf crossK = ctx.makeBuf(bsz(4 * crossLayer));
+            Buf crossV = ctx.makeBuf(bsz(4 * crossLayer));
+            const int nchunks = std::max(1, int(divup(uint32_t(T_valid), 64)));
+            Buf crossPartO = ctx.makeBuf(bsz(size_t(decH) * nchunks * decHd));
+            Buf crossStats = ctx.makeBuf(bsz(size_t(2) * decH * nchunks));
+            Buf crossTmpK = ctx.makeBuf(bsz(size_t(T) * decD));
+            Buf crossTmpV = ctx.makeBuf(bsz(size_t(T) * decD));
+            // self-attention caches [layer][Hkv][cap][hd]
+            const size_t selfLayer = size_t(decHkv) * npos * decHd;
+            Buf selfK = ctx.makeBuf(bsz(4 * selfLayer));
+            Buf selfV = ctx.makeBuf(bsz(4 * selfLayer));
+            // per-token working buffers
+            Buf decX = ctx.makeBuf(bsz(decD));
+            Buf decHbuf = ctx.makeBuf(bsz(decD));
+            Buf decTmp = ctx.makeBuf(bsz(decD));
+            Buf selfO = ctx.makeBuf(bsz(decD));
+            Buf qin = ctx.makeBuf(bsz(decD));
+            Buf kin = ctx.makeBuf(bsz(decHkv * decHd));
+            Buf vin = ctx.makeBuf(bsz(decHkv * decHd));
+            Buf qproc = ctx.makeBuf(bsz(decD));
+            Buf kproc = ctx.makeBuf(bsz(decHkv * decHd));
+            Buf dgate = ctx.makeBuf(bsz(decFF));
+            Buf dup = ctx.makeBuf(bsz(decFF));
+            Buf dsw = ctx.makeBuf(bsz(decFF));
+            Buf dlogits = ctx.makeBuf(bsz(vocab));
+            Buf dargmax = ctx.makeBuf(4);
+
+            ctx.resetDescPool();
+            ctx.beginRecord();
+            for (int l = 0; l < 4; ++l) {
+                const std::string b = "dec.blocks." + std::to_string(l) + ".";
+                linear_q8_f32(encDec, b + "cross_attn.k.weight", "", crossTmpK, T, decD, decD);
+                {
+                    PC p;
+                    p.v[0] = T;
+                    p.v[1] = decH;
+                    p.v[2] = decHd;
+                    p.v[3] = 1;
+                    p.v[4] = fbits(EF);
+                    ctx.dispatch("dec_heads_norm",
+                                 {Bind{&crossTmpK, 0, 0}, W(b + "cross_attn.k_norm.weight"),
+                                  Bind{&crossK, l * crossLayer * 4, crossLayer * 4}},
+                                 p.v, 20, divup(uint32_t(T) * decH * decHd, 256), 1, 1);
+                }
+                linear_q8_f32(encDec, b + "cross_attn.v.weight", "", crossTmpV, T, decD, decD);
+                {
+                    PC p;
+                    p.v[0] = T;
+                    p.v[1] = decH;
+                    p.v[2] = decHd;
+                    p.v[3] = 0;
+                    p.v[4] = fbits(EF);
+                    ctx.dispatch("dec_heads_norm",
+                                 {Bind{&crossTmpV, 0, 0}, W(b + "cross_attn.q_norm.weight"),
+                                  Bind{&crossV, l * crossLayer * 4, crossLayer * 4}},
+                                 p.v, 20, divup(uint32_t(T) * decH * decHd, 256), 1, 1);
+                }
+            }
+            ctx.endRecord();
+            ctx.submit();
+
+            // ---- record the per-token decode graph once; token id / position come from paramsBuf ----
+            Buf decQKV = ctx.makeBuf(bsz(decD + 2 * decHkv * decHd));
+            Buf dgu = ctx.makeBuf(bsz(2 * decFF));
+            void* paramsPtr = nullptr;
+            void* argmaxPtr = nullptr;
+            Buf paramsBuf = ctx.makeMappedBuf(16, &paramsPtr);
+            Buf argmaxOut = ctx.makeMappedBuf(16, &argmaxPtr);
+            int32_t* paramsHost = reinterpret_cast<int32_t*>(paramsPtr);
+            int32_t* argmaxHost = reinterpret_cast<int32_t*>(argmaxPtr);
+
+            ctx.resetDescPool();
+            ctx.beginRecord();
+            auto gemv = [&](const Buf& A, const std::string& wname, const Buf& Y, uint32_t N, uint32_t K) {
+                PC p;
+                p.v[0] = N;
+                p.v[1] = K;
+                ctx.dispatch("gemv_q8", {Bind{&A, 0, 0}, W(wname), Bind{&Y, 0, 0}}, p.v, 8, N, 1, 1);
+            };
+            auto dec_norm_rope = [&](Bind in, const std::string& normName, const Buf& OutB, uint32_t H, uint32_t ropeFlag) {
+                PC p;
+                p.v[0] = H;
+                p.v[1] = decHd;
+                p.v[2] = 0;
+                p.v[3] = ropeFlag;
+                p.v[4] = fbits(EF);
+                p.v[5] = uint32_t(npos);
+                ctx.dispatch("dec_qk_norm_rope",
+                             {in, W(normName), Bind{&decRope, 0, 0}, Bind{&OutB, 0, 0}, Bind{&paramsBuf, 0, 0}}, p.v, 24,
+                             H, 1, 1);
+            };
+            {
+                PC p;
+                p.v[0] = decD;
+                ctx.dispatch("embed_q8", {W("dec.embed.token.weight"), Bind{&decX, 0, 0}, Bind{&paramsBuf, 0, 0}},
+                             p.v, 4, divup(decD, 256), 1, 1);
+            }
+            for (int l = 0; l < 4; ++l) {
+                const std::string b = "dec.blocks." + std::to_string(l) + ".";
+                // self-attention (packed q||k||v gemv)
+                rmsnorm(decX, b + "norm_self.weight", decHbuf, 1, decD);
+                gemv(decHbuf, "decpack." + std::to_string(l) + ".self_qkv", decQKV, decD + 2 * decHkv * decHd, decD);
+                dec_norm_rope(Bind{&decQKV, 0, 0}, b + "self_attn.q_norm.weight", qproc, decH, 1);
+                dec_norm_rope(Bind{&decQKV, decD * 4, 0}, b + "self_attn.k_norm.weight", kproc, decHkv, 1);
+                {
+                    PC p;
+                    p.v[0] = decHkv;
+                    p.v[1] = decHd;
+                    p.v[2] = 0;
+                    p.v[3] = uint32_t(npos);
+                    ctx.dispatch("dec_kv_write",
+                                 {Bind{&kproc, 0, 0}, Bind{&decQKV, (decD + decHkv * decHd) * 4, 0},
+                                  Bind{&selfK, l * selfLayer * 4, 0}, Bind{&selfV, l * selfLayer * 4, 0},
+                                  Bind{&paramsBuf, 0, 0}},
+                                 p.v, 16, divup(decHkv * decHd, 256), 1, 1);
+                }
+                {
+                    PC p;
+                    p.v[0] = decH;
+                    p.v[1] = decHkv;
+                    p.v[2] = 0;
+                    p.v[3] = uint32_t(npos);
+                    p.v[4] = fbits(kq_dec_scale);
+                    ctx.dispatch("dec_self_attn",
+                                 {Bind{&qproc, 0, 0}, Bind{&selfK, l * selfLayer * 4, 0},
+                                  Bind{&selfV, l * selfLayer * 4, 0}, Bind{&selfO, 0, 0}, Bind{&paramsBuf, 0, 0}},
+                                 p.v, 20, decH, 1, 1);
+                }
+                gemv(selfO, b + "self_attn.out.weight", decTmp, decD, decD);
+                residual(decX, decTmp, decD, 1.0f);
+                // cross-attention
+                rmsnorm(decX, b + "norm_cross.weight", decHbuf, 1, decD);
+                gemv(decHbuf, b + "cross_attn.q.weight", qin, decD, decD);
+                dec_norm_rope(Bind{&qin, 0, 0}, b + "cross_attn.q_norm.weight", qproc, decH, 0);
+                {
+                    PC p;
+                    p.v[0] = decH;
+                    p.v[1] = T;
+                    p.v[2] = T_valid;
+                    p.v[3] = uint32_t(nchunks);
+                    p.v[4] = fbits(kq_dec_scale);
+                    ctx.dispatch("dec_cross_partial",
+                                 {Bind{&qproc, 0, 0}, Bind{&crossK, l * crossLayer * 4, 0},
+                                  Bind{&crossV, l * crossLayer * 4, 0}, Bind{&crossPartO, 0, 0},
+                                  Bind{&crossStats, 0, 0}},
+                                 p.v, 20, decH, nchunks, 1);
+                }
+                {
+                    PC p;
+                    p.v[0] = decH;
+                    p.v[1] = uint32_t(nchunks);
+                    ctx.dispatch("dec_cross_reduce",
+                                 {Bind{&crossPartO, 0, 0}, Bind{&crossStats, 0, 0}, Bind{&selfO, 0, 0}}, p.v, 8, decH, 1,
+                                 1);
+                }
+                gemv(selfO, b + "cross_attn.out.weight", decTmp, decD, decD);
+                residual(decX, decTmp, decD, 1.0f);
+                // MLP (packed gate||up gemv)
+                rmsnorm(decX, b + "norm_ff.weight", decHbuf, 1, decD);
+                gemv(decHbuf, "decpack." + std::to_string(l) + ".ff_gu", dgu, 2 * decFF, decD);
+                {
+                    PC p;
+                    p.v[0] = decFF;
+                    ctx.dispatch("swiglu", {Bind{&dgu, 0, 0}, Bind{&dgu, decFF * 4, 0}, Bind{&dsw, 0, 0}}, p.v, 4,
+                                 divup(decFF, 256), 1, 1);
+                }
+                gemv(dsw, b + "ffn.down_proj.weight", decTmp, decD, decFF);
+                residual(decX, decTmp, decD, 1.0f);
+            }
+            rmsnorm(decX, "dec.final_norm.weight", decHbuf, 1, decD);
+            gemv(decHbuf, "dec.embed.token.weight", dlogits, vocab, decD);
+            {
+                PC p;
+                p.v[0] = vocab;
+                ctx.dispatch("argmax", {Bind{&dlogits, 0, 0}, Bind{&argmaxOut, 0, 0}}, p.v, 4, 1, 1, 1);
+            }
+            ctx.endRecord();
+
+            auto decode_step = [&](int32_t token, int pos) -> int32_t {
+                paramsHost[0] = token;
+                paramsHost[1] = pos;
+                ctx.submit();
+                return argmaxHost[0];
+            };
+
+            std::printf("style=%s prompt:", style.c_str());
+            for (int32_t t : prompt) std::printf(" %d", t);
+            std::printf(" cap=%d\n", cap);
+            const auto t0 = std::chrono::steady_clock::now();
+            int pos = 0;
+            int32_t next = -1;
+            for (int32_t t : prompt) {
+                next = decode_step(t, pos);
+                ++pos;
+            }
+            std::vector<int32_t> gen;
+            while (next != tk.eos && int(prompt.size() + gen.size()) < cap) {
+                gen.push_back(next);
+                if (int(prompt.size() + gen.size()) >= cap) break;
+                next = decode_step(next, pos);
+                ++pos;
+            }
+            const double dec_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const std::string text = tk.decode(gen);
+            std::printf("decoded: tokens=%zu ms=%.1f ms_per_token=%.3f\n", gen.size(), dec_ms,
+                        gen.empty() ? 0.0 : dec_ms / double(gen.size()));
+            std::printf("token_ids:");
+            for (int32_t id : gen) std::printf(" %d", id);
+            std::printf("\ntext: %s\n", text.c_str());
+            if (prof && ctx.qidx) {
+                const auto ts = ctx.readTs(ctx.qidx);
+                std::map<std::string, std::pair<double, int>> agg;
+                for (uint32_t i = 0; i < ctx.qidx / 2; ++i) {
+                    auto& a = agg[ctx.profNames[i]];
+                    a.first += ts[2 * i + 1] - ts[2 * i];
+                    a.second += 1;
+                }
+                std::vector<std::pair<double, std::string>> rows;
+                double total = 0;
+                for (const auto& kv : agg) {
+                    total += kv.second.first;
+                    rows.push_back({kv.second.first, kv.first + " x" + std::to_string(kv.second.second)});
+                }
+                std::sort(rows.begin(), rows.end(), [](auto& a, auto& b) { return a.first > b.first; });
+                std::printf("decode step profile (sum %.3f ms):\n", total);
+                for (size_t i = 0; i < rows.size() && i < 10; ++i)
+                    std::printf("  %-24s %8.3f ms\n", rows[i].second.c_str(), rows[i].first);
+            }
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "FATAL: %s\n", e.what());
+        return 1;
+    }
+}

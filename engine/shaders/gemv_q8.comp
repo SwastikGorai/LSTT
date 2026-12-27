@@ -1,0 +1,52 @@
+#version 450
+// y[N] = W[N,K] (Q8_0) * x[K] (f32). One workgroup of 128 threads per row; subgroup reduction (1 barrier).
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+struct block_q8_0_p16 {
+    float16_t d;
+    int16_t qs[16];
+};
+
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 1) readonly buffer W { block_q8_0_p16 w[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant, std430) uniform PC { uint N; uint K; };
+
+shared float red[8];
+
+int s8(uint byte) { return int((byte ^ 128u) & 0xFFu) - 128; }
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (row >= N) return;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint nblocks = K >> 5;
+    const uint ngroups = nblocks * 8u;  // 4 elements per group
+    float acc = 0.0;
+    for (uint g = tid; g < ngroups; g += 128u) {
+        const uint b = g >> 3;
+        const uint sub = g & 7u;
+        const block_q8_0_p16 blk = w[row * nblocks + b];
+        const uint lo = uint(int(blk.qs[sub * 2u])) & 0xFFFFu;
+        const uint hi = uint(int(blk.qs[sub * 2u + 1u])) & 0xFFFFu;
+        const vec4 xf = x[g];
+        float d4 = float(s8(lo & 0xFFu)) * xf.x;
+        d4 += float(s8(lo >> 8)) * xf.y;
+        d4 += float(s8(hi & 0xFFu)) * xf.z;
+        d4 += float(s8(hi >> 8)) * xf.w;
+        acc += d4 * float(blk.d);
+    }
+    const float s = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = s;
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        float tot = 0.0;
+        for (uint i = 0; i < gl_NumSubgroups; ++i) tot += red[i];
+        y[row] = tot;
+    }
+}

@@ -1,0 +1,67 @@
+#version 450
+// Encoder per-head RMSNorm on Q/K + RoPE (neox) + V reorder. One workgroup (128 threads) per (t, head).
+// in: Q,K,V [T][nh*hd]; out: [nh][T][hd]; norms [q_norm, k_norm]; rope [cos(T*hd), sin(T*hd)]. hd <= 96.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Qin { float qin[]; };
+layout(std430, binding = 1) readonly buffer Kin { float kin[]; };
+layout(std430, binding = 2) readonly buffer Vin { float vin[]; };
+layout(std430, binding = 3) writeonly buffer Qout { float qout[]; };
+layout(std430, binding = 4) writeonly buffer Kout { float kout[]; };
+layout(std430, binding = 5) writeonly buffer Vout { float vout[]; };
+layout(std430, binding = 6) readonly buffer Norms { float norms[]; };
+layout(std430, binding = 7) readonly buffer Rope { float rope[]; };
+layout(push_constant, std430) uniform PC { uint T; uint nh; uint hd; uint eps_bits; };
+
+shared float sQ[96];
+shared float sK[96];
+shared float red[128];
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint t = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint D = nh * hd;
+    const uint base = t * D + h * hd;
+    const float eps = uintBitsToFloat(eps_bits);
+    if (tid < hd) {
+        sQ[tid] = qin[base + tid];
+        sK[tid] = kin[base + tid];
+    }
+    red[tid] = (tid < hd) ? sQ[tid] * sQ[tid] : 0.0;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    const float sq = red[0];
+    barrier();
+    red[tid] = (tid < hd) ? sK[tid] * sK[tid] : 0.0;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    const float sk = red[0];
+    if (tid < hd) {
+        const uint d = tid;
+        const uint halfd = hd >> 1;
+        const uint pd = (d < halfd) ? d + halfd : d - halfd;
+        const float qinv = inversesqrt(sq / float(hd) + eps);
+        const float kinv = inversesqrt(sk / float(hd) + eps);
+        const float qv = sQ[d] * qinv * norms[d];
+        const float qp = sQ[pd] * qinv * norms[pd];
+        const float kv = sK[d] * kinv * norms[hd + d];
+        const float kp = sK[pd] * kinv * norms[hd + pd];
+        const float cv = rope[t * hd + d];
+        const float sv = rope[T * hd + t * hd + d];
+        const uint oi = (h * T + t) * hd + d;
+        if (d < halfd) {
+            qout[oi] = qv * cv - qp * sv;
+            kout[oi] = kv * cv - kp * sv;
+        } else {
+            qout[oi] = qv * cv + qp * sv;
+            kout[oi] = kv * cv + kp * sv;
+        }
+        vout[oi] = vin[base + d];
+    }
+}

@@ -42,6 +42,29 @@ powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
 
 Outputs `dist\LSTT\LSTT.exe` (portable folder) and `dist\LSTTSetup-0.1.0.exe` (installer).
 
+## Custom engine (experimental, not wired into the tray app yet)
+
+`engine/` has my own raw Vulkan 1.3 encoder-decoder for the nano Q8_0 model (no transcribe.cpp/ggml at
+inference time): mel frontend, 24-layer conformer encoder, 4-layer GQA decoder, greedy loop, tokenizer.
+It is tuned for the RX 5500M (gfx1012) - Q8xQ8 int8-dot GEMMs, one-time-recorded decoder step graph,
+tiled vec4 attention, subgroup reductions. What changed over the rounds:
+
+- m1: encoder port + mel frontend, checked against stock runtime tensor dumps
+- m2: decoder + greedy loop + tokenizer -> 12/12 transcripts byte-identical to stock
+- m3: rx 5500m tuning -> 4.67 s clip ~58 ms (stock 126 ms), 34.8 s clip ~259 ms (stock 576 ms);
+  400 heldout clips (Monsoon en-IN + Svarah): WER same as stock (4.25% / 12.33%), 397/400 raw
+  transcripts identical
+
+```powershell
+uv run python engine\build.py    # needs Vulkan SDK + MinGW g++
+engine\build\lstt_engine.exe --model <gguf> --wav <16k mono wav> --decode --style verbatim
+```
+
+`microbench/` has the gfx1012 microbenchmarks that drove the M3 choices (int8 dot vs f16/f32, GEMV
+bandwidth, LDS, dispatch latency). `bench/fetch_heldout.py` and `bench/eval_heldout.py` build and score
+the held-out WER subsets (the eval script needs jiwer: `uv run --with jiwer python bench\eval_heldout.py`).
+More details are in `engine/README.md` and the comment blocks at the top of `engine/src/main.cpp`.
+
 ## Development
 
 ```powershell

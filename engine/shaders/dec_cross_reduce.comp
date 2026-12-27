@@ -1,0 +1,26 @@
+#version 450
+// Decoder cross-attention split-key reduce: one workgroup (128 = hd) per head.
+// partO [H][nchunks][128], stats [2][H][nchunks] (max, sum) -> O [H*128].
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer PartO { float po[]; };
+layout(std430, binding = 1) readonly buffer Stats { float st[]; };
+layout(std430, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant, std430) uniform PC { uint H; uint nchunks; };
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint base = h * nchunks;
+    float mx = -3.402823466e38;
+    for (uint c = 0; c < nchunks; ++c) mx = max(mx, st[base + c]);
+    float denom = 0.0;
+    float acc = 0.0;
+    for (uint c = 0; c < nchunks; ++c) {
+        const float sum = st[H * nchunks + base + c];
+        if (sum <= 0.0) continue;
+        const float w = exp(st[base + c] - mx) * sum;
+        denom += w;
+        acc += w * po[(base + c) * 128u + tid];
+    }
+    o[h * 128u + tid] = denom > 0.0 ? acc / denom : 0.0;
+}

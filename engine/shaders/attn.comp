@@ -1,0 +1,85 @@
+#version 450
+// Tiled encoder self-attention v3 (hd=96, nano): 16 queries/workgroup, 16-key tiles in shared K,
+// vec4 shared/global loads (padded shared rows to avoid bank conflicts), online softmax.
+// Q,K,V layout [nh][T][96] viewed as vec4[24]; O layout [T][nh*96] viewed as vec4[nh*24].
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Q { vec4 q4[]; };
+layout(std430, binding = 1) readonly buffer K { vec4 k4[]; };
+layout(std430, binding = 2) readonly buffer V { vec4 v4[]; };
+layout(std430, binding = 3) writeonly buffer O { vec4 o4[]; };
+layout(push_constant, std430) uniform PC { uint T; uint valid; uint nh; uint hd; uint scale_bits; };
+
+shared vec4 sQ[16][25];
+shared vec4 sK[16][25];
+shared float sScore[16][16];
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint tq0 = gl_WorkGroupID.y * 16u;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint qi = tid / 8u;    // 0..15 query in tile
+    const uint lane = tid % 8u;  // 0..7 within query group
+    const float scale = uintBitsToFloat(scale_bits);
+    const uint qt = tq0 + qi;
+
+    if (qt < T) {
+        for (uint j = 0; j < 3u; ++j) {
+            const uint v = lane + j * 8u;
+            sQ[qi][v] = q4[(h * T + qt) * 24u + v];
+        }
+    } else {
+        for (uint j = 0; j < 3u; ++j) sQ[qi][lane + j * 8u] = vec4(0.0);
+    }
+    barrier();
+
+    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0), acc2 = vec4(0.0);
+    float mval = -3.402823466e38;
+    float lsum = 0.0;
+
+    for (uint k0 = 0; k0 < valid; k0 += 16u) {
+        for (uint idx = tid; idx < 384u; idx += 128u) {
+            const uint kk = idx / 24u;
+            const uint v = idx % 24u;
+            const uint tk = k0 + kk;
+            sK[kk][v] = (tk < valid) ? k4[(h * T + tk) * 24u + v] : vec4(0.0);
+        }
+        barrier();
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0);
+        for (uint v = 0; v < 24u; ++v) {
+            const vec4 qv = sQ[qi][v];
+            a0 = fma(qv, sK[lane][v], a0);
+            a1 = fma(qv, sK[lane + 8u][v], a1);
+        }
+        sScore[qi][lane] = ((a0.x + a0.y) + (a0.z + a0.w)) * scale;
+        sScore[qi][lane + 8u] = ((a1.x + a1.y) + (a1.z + a1.w)) * scale;
+        barrier();
+        const uint kcount = min(16u, valid - k0);
+        float m_tile = -3.402823466e38;
+        for (uint kk = 0; kk < kcount; ++kk) m_tile = max(m_tile, sScore[qi][kk]);
+        const float m_new = max(mval, m_tile);
+        const float rescale = exp(mval - m_new);
+        float l_tile = 0.0;
+        acc0 *= rescale;
+        acc1 *= rescale;
+        acc2 *= rescale;
+        for (uint kk = 0; kk < kcount; ++kk) {
+            const float w = exp(sScore[qi][kk] - m_new);
+            l_tile += w;
+            const uint vb = (h * T + k0 + kk) * 24u;
+            acc0 = fma(vec4(w), v4[vb + lane], acc0);
+            acc1 = fma(vec4(w), v4[vb + lane + 8u], acc1);
+            acc2 = fma(vec4(w), v4[vb + lane + 16u], acc2);
+        }
+        lsum = lsum * rescale + l_tile;
+        mval = m_new;
+        barrier();
+    }
+
+    if (qt < T) {
+        const float inv = 1.0 / lsum;
+        const uint ob = qt * (nh * 24u) + h * 24u;
+        o4[ob + lane] = acc0 * inv;
+        o4[ob + lane + 8u] = acc1 * inv;
+        o4[ob + lane + 16u] = acc2 * inv;
+    }
+}

@@ -1,0 +1,37 @@
+#version 450
+// Argmax over N f32 logits (first index on ties).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Out { int out_idx[]; };
+layout(push_constant, std430) uniform PC { uint N; };
+
+shared float sval[256];
+shared int sidx[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    float best = -3.402823466e38;
+    int bi = -1;
+    for (uint i = tid; i < N; i += 256u) {
+        const float v = x[i];
+        if (bi < 0 || v > best) {
+            best = v;
+            bi = int(i);
+        }
+    }
+    sval[tid] = best;
+    sidx[tid] = bi;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) {
+            const float v2 = sval[tid + s];
+            const int i2 = sidx[tid + s];
+            if (v2 > sval[tid] || (v2 == sval[tid] && (sidx[tid] < 0 || i2 < sidx[tid]))) {
+                sval[tid] = v2;
+                sidx[tid] = i2;
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) out_idx[0] = sidx[0];
+}

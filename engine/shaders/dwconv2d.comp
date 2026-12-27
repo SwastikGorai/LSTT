@@ -1,0 +1,34 @@
+#version 450
+// Subsampling depthwise conv (3x3, stride 2, pad 1) + bias + time mask.
+// in/out layout [T][F][C] (c fastest); weight [C][3][3] (kh,kw).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer In { float in_v[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 3) writeonly buffer Out { float out_v[]; };
+layout(push_constant, std430) uniform PC { uint T_in; uint F_in; uint T_out; uint F_out; uint valid; uint C; };
+
+void main() {
+    const uint id = gl_GlobalInvocationID.x;
+    const uint total = T_out * F_out * C;
+    if (id >= total) return;
+    const uint c = id % C;
+    const uint rest = id / C;
+    const uint f = rest % F_out;
+    const uint t = rest / F_out;
+    if (t >= valid) {
+        out_v[id] = 0.0;
+        return;
+    }
+    float acc = bias[c];
+    for (int kh = 0; kh < 3; ++kh) {
+        const int it = int(2u * t) - 1 + kh;
+        if (it < 0 || it >= int(T_in)) continue;
+        for (int kw = 0; kw < 3; ++kw) {
+            const int iw = int(2u * f) - 1 + kw;
+            if (iw < 0 || iw >= int(F_in)) continue;
+            acc += in_v[(uint(it) * F_in + uint(iw)) * C + c] * w[c * 9u + uint(kh) * 3u + uint(kw)];
+        }
+    }
+    out_v[id] = acc;
+}

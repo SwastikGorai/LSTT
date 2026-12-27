@@ -1,0 +1,82 @@
+#version 450
+// Decoder cross-attention split-key partial: one workgroup per (head, key chunk of 64 keys).
+// vec4 K/Q loads + 4-way unrolled V accumulation.
+// Q [H*128] vec4; Kc [H][Tstride][128] vec4; Vc [H][Tstride][128] scalar;
+// partial O [H][nchunks][128] scalar; stats [2][H][nchunks] (max, sum).
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Q { vec4 q4[]; };
+layout(std430, binding = 1) readonly buffer Kc { vec4 kc4[]; };
+layout(std430, binding = 2) readonly buffer Vc { float vc[]; };
+layout(std430, binding = 3) writeonly buffer PartO { float po[]; };
+layout(std430, binding = 4) writeonly buffer Stats { float st[]; };
+layout(push_constant, std430) uniform PC { uint H; uint Tstride; uint Tvalid; uint nchunks; uint scale_bits; };
+
+shared float scores[64];
+shared float red[128];
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint chunk = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    const float scale = uintBitsToFloat(scale_bits);
+    const uint kstart = chunk * 64u;
+    const uint kend = min(kstart + 64u, Tvalid);
+
+    float s0 = -3.402823466e38;
+    if (tid < 64u) {
+        const uint tk = kstart + tid;
+        if (tk < kend) {
+            float dot = 0.0;
+            const uint qb = h * 32u;
+            const uint kb = (h * Tstride + tk) * 32u;
+            vec4 a = vec4(0.0);
+            for (uint j = 0; j < 32u; ++j) a = fma(q4[qb + j], kc4[kb + j], a);
+            dot = (a.x + a.y) + (a.z + a.w);
+            s0 = dot * scale;
+        }
+        scores[tid] = s0;
+    }
+    red[tid] = (tid < 64u) ? s0 : -3.402823466e38;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (tid < s) red[tid] = max(red[tid], red[tid + s]);
+        barrier();
+    }
+    const float mx = red[0];
+    barrier();
+    float e0 = 0.0;
+    if (tid < 64u) {
+        const uint tk = kstart + tid;
+        if (tk < kend) {
+            e0 = exp(s0 - mx);
+            scores[tid] = e0;
+        } else {
+            scores[tid] = 0.0;
+        }
+    }
+    red[tid] = e0;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    const float sum = red[0];
+    barrier();
+    const uint cnt = kend - kstart;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    uint kk = 0;
+    for (; kk + 3u < cnt; kk += 4u) {
+        a0 += scores[kk] * vc[(h * Tstride + kstart + kk) * 128u + tid];
+        a1 += scores[kk + 1u] * vc[(h * Tstride + kstart + kk + 1u) * 128u + tid];
+        a2 += scores[kk + 2u] * vc[(h * Tstride + kstart + kk + 2u) * 128u + tid];
+        a3 += scores[kk + 3u] * vc[(h * Tstride + kstart + kk + 3u) * 128u + tid];
+    }
+    for (; kk < cnt; ++kk) a0 += scores[kk] * vc[(h * Tstride + kstart + kk) * 128u + tid];
+    const float acc = (a0 + a1) + (a2 + a3);
+    const uint idx = h * nchunks + chunk;
+    po[idx * 128u + tid] = sum > 0.0 ? acc / sum : 0.0;
+    if (tid == 0u) {
+        st[idx] = mx;
+        st[H * nchunks + idx] = sum;
+    }
+}

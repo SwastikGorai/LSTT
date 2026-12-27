@@ -1,0 +1,28 @@
+#version 450
+// Reorder [T][H*hd] -> [H][T][hd], optionally applying per-head RMSNorm with norm[hd].
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer In { float in_v[]; };
+layout(std430, binding = 1) readonly buffer Norm { float norm[]; };
+layout(std430, binding = 2) writeonly buffer Out { float out_v[]; };
+layout(push_constant, std430) uniform PC { uint T; uint H; uint hd; uint norm_flag; uint eps_bits; };
+
+void main() {
+    const uint id = gl_GlobalInvocationID.x;
+    if (id >= T * H * hd) return;
+    const uint d = id % hd;
+    const uint rest = id / hd;
+    const uint h = rest % H;
+    const uint t = rest / H;
+    const uint base = id - d;
+    float v = in_v[base + d];
+    if (norm_flag != 0u) {
+        float sq = 0.0;
+        for (uint i = 0; i < hd; ++i) {
+            const float w = in_v[base + i];
+            sq += w * w;
+        }
+        const float inv = inversesqrt(sq / float(hd) + uintBitsToFloat(eps_bits));
+        v *= inv * norm[d];
+    }
+    out_v[(h * T + t) * hd + d] = v;
+}
