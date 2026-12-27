@@ -1,0 +1,325 @@
+import json
+import math
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from lstt.config import Config, config_from_dict, load_config, save_config
+from lstt.hotkeys import (
+    Hotkey,
+    KeyCapture,
+    KeyboardTrigger,
+    MouseCapture,
+    MouseTrigger,
+    VK_ESCAPE,
+)
+from lstt.textutil import frame_rms_dbfs, gate_decision, strip_repetition_loop
+
+
+class TextUtilTests(unittest.TestCase):
+    def test_gate_skips_digital_silence_and_short_clips(self):
+        sr = 16000
+        silence = np.zeros(sr * 2, dtype=np.float32)
+        self.assertLess(frame_rms_dbfs(silence), -150.0)
+        ok, reason = gate_decision(silence)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "silent")
+
+        short = np.full(int(sr * 0.1), 0.2, dtype=np.float32)
+        ok, reason = gate_decision(short)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "too_short")
+
+        empty = np.zeros(0, dtype=np.float32)
+        self.assertEqual(gate_decision(empty), (False, "empty"))
+
+    def test_gate_passes_speech_like_level_and_disabled_gate(self):
+        sr = 16000
+        rng = np.random.default_rng(0)
+        speech = (rng.standard_normal(sr) * 0.1).astype(np.float32)  # about -20 dBFS rms
+        self.assertTrue(frame_rms_dbfs(speech) > -25.0)
+        self.assertEqual(gate_decision(speech), (True, "ok"))
+        quiet = (rng.standard_normal(sr) * 0.0001).astype(np.float32)
+        ok, reason = gate_decision(quiet)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "silent")
+        self.assertEqual(gate_decision(quiet, enabled=False), (True, "ok"))
+
+    def test_gate_uses_loudest_20ms_frame(self):
+        sr = 16000
+        pcm = np.zeros(sr, dtype=np.float32)
+        pcm[8000:8000 + 320] = 0.2  # one loud 20 ms frame inside 1 s of silence
+        self.assertTrue(gate_decision(pcm, threshold_dbfs=-60.0)[0])
+
+    def test_repetition_loop_collapses_measured_hallucination(self):
+        loop = "And then we have " + ", ".join(["the"] * 10) + "."
+        out = strip_repetition_loop(loop)
+        self.assertEqual(out, "And then we have the,")
+        self.assertEqual(strip_repetition_loop("no " * 10 + "problem"), "no problem")
+
+    def test_repetition_guard_leaves_normal_text_untouched(self):
+        samples = [
+            "Run the Docker build with Vulkan enabled.",
+            "We should double check the 45,000 rupees threshold and merge the pull request.",
+            "No, no, no — that is not what I meant.",
+            "very very very important",
+            "",
+        ]
+        for text in samples:
+            self.assertEqual(strip_repetition_loop(text), text)
+
+
+class HotkeyParseTests(unittest.TestCase):
+    def test_parse_and_canonicalize(self):
+        self.assertEqual(Hotkey.parse("Ctrl+Alt+Space").spec, "ctrl+alt+space")
+        self.assertEqual(Hotkey.parse("alt+ctrl+space").spec, "ctrl+alt+space")
+        self.assertEqual(Hotkey.parse("control+shift+f9").spec, "ctrl+shift+f9")
+        self.assertEqual(Hotkey.parse("f9").spec, "f9")
+        self.assertEqual(Hotkey.parse("ctrl_r").spec, "ctrl_r")
+        self.assertEqual(Hotkey.parse("mouse.x1").spec, "mouse.x1")
+        hk = Hotkey.parse("ctrl+alt+space")
+        self.assertEqual((hk.kind, hk.mods, hk.vk), ("keyboard", frozenset({"ctrl", "alt"}), 0x20))
+        self.assertEqual(Hotkey.parse("f13").vk, 0x7C)
+
+    def test_parse_rejects_bad_specs(self):
+        for bad in ("", "ctrl", "ctrl+a+b", "nope", "mouse.left", "ctrl++a", "ctrl_r+space"):
+            with self.assertRaises(ValueError, msg=bad):
+                Hotkey.parse(bad)
+
+
+class KeyboardTriggerTests(unittest.TestCase):
+    CTRL_L, CTRL_R, ALT_L, SHIFT_L, SPACE, F9 = 0xA2, 0xA3, 0xA4, 0xA0, 0x20, 0x78
+
+    def make(self, spec="ctrl+alt+space", mode="hold"):
+        calls = []
+        state = {"recording": False}
+
+        def on_start():
+            calls.append("start")
+            if state["recording"]:
+                return False
+            state["recording"] = True
+            return True
+
+        def on_stop():
+            calls.append("stop")
+            state["recording"] = False
+
+        def on_cancel():
+            calls.append("cancel")
+            state["recording"] = False
+
+        trig = KeyboardTrigger(Hotkey.parse(spec), mode, on_start, on_stop, on_cancel)
+        return trig, calls
+
+    def test_hold_combo_starts_stops_and_swallows_only_main_key(self):
+        trig, calls = self.make()
+        self.assertFalse(trig.handle(self.CTRL_L, True))
+        self.assertFalse(trig.handle(self.ALT_L, True))
+        self.assertTrue(trig.handle(self.SPACE, True))
+        self.assertTrue(trig.handle(self.SPACE, True))  # auto-repeat swallowed
+        self.assertTrue(trig.handle(self.SPACE, False))
+        self.assertFalse(trig.handle(self.ALT_L, False))
+        self.assertFalse(trig.handle(self.CTRL_L, False))
+        self.assertEqual(calls, ["start", "stop"])
+
+    def test_hold_extra_modifier_does_not_trigger(self):
+        trig, calls = self.make()
+        for vk in (self.CTRL_L, self.ALT_L, self.SHIFT_L, self.SPACE):
+            self.assertFalse(trig.handle(vk, True))
+        self.assertFalse(trig.handle(self.SPACE, False))
+        self.assertEqual(calls, [])
+
+    def test_hold_plain_key_without_modifiers_is_not_swallowed(self):
+        trig, calls = self.make()
+        self.assertFalse(trig.handle(self.SPACE, True))
+        self.assertFalse(trig.handle(self.SPACE, False))
+        self.assertEqual(calls, [])
+
+    def test_hold_releasing_modifier_stops_and_late_main_keyup_is_swallowed(self):
+        trig, calls = self.make()
+        trig.handle(self.CTRL_L, True)
+        trig.handle(self.ALT_L, True)
+        self.assertTrue(trig.handle(self.SPACE, True))
+        self.assertFalse(trig.handle(self.ALT_L, False))
+        self.assertEqual(calls, ["start", "stop"])
+        self.assertTrue(trig.handle(self.SPACE, False))
+        self.assertFalse(trig.handle(self.SPACE, False))
+        self.assertEqual(calls, ["start", "stop"])
+
+    def test_escape_cancels_while_active(self):
+        trig, calls = self.make()
+        trig.handle(self.CTRL_L, True)
+        trig.handle(self.ALT_L, True)
+        trig.handle(self.SPACE, True)
+        self.assertTrue(trig.handle(VK_ESCAPE, True))
+        self.assertTrue(trig.handle(VK_ESCAPE, False))
+        self.assertTrue(trig.handle(self.SPACE, False))  # late key-up swallowed once
+        self.assertEqual(calls, ["start", "cancel"])
+
+    def test_escape_passes_through_when_idle(self):
+        trig, calls = self.make()
+        self.assertFalse(trig.handle(VK_ESCAPE, True))
+        self.assertFalse(trig.handle(VK_ESCAPE, False))
+        self.assertEqual(calls, [])
+
+    def test_toggle_starts_and_stops_on_successive_presses(self):
+        trig, calls = self.make("ctrl+alt+space", mode="toggle")
+        trig.handle(self.CTRL_L, True)
+        trig.handle(self.ALT_L, True)
+        self.assertTrue(trig.handle(self.SPACE, True))
+        self.assertTrue(trig.handle(self.SPACE, False))
+        self.assertEqual(calls, ["start"])
+        self.assertTrue(trig.handle(self.SPACE, True))
+        self.assertTrue(trig.handle(self.SPACE, False))
+        self.assertEqual(calls, ["start", "stop"])
+
+    def test_single_modifier_trigger(self):
+        trig, calls = self.make("ctrl_r", mode="hold")
+        self.assertFalse(trig.handle(self.CTRL_L, True))
+        self.assertFalse(trig.handle(self.CTRL_L, False))
+        self.assertTrue(trig.handle(self.CTRL_R, True))
+        self.assertTrue(trig.handle(self.CTRL_R, False))
+        self.assertEqual(calls, ["start", "stop"])
+
+    def test_single_key_requires_no_extra_modifiers(self):
+        trig, calls = self.make("f9", mode="toggle")
+        self.assertFalse(trig.handle(self.SHIFT_L, True))
+        self.assertFalse(trig.handle(self.F9, True))
+        self.assertFalse(trig.handle(self.F9, False))
+        self.assertFalse(trig.handle(self.SHIFT_L, False))
+        self.assertEqual(calls, [])
+        self.assertTrue(trig.handle(self.F9, True))
+        self.assertTrue(trig.handle(self.F9, False))
+        self.assertEqual(calls, ["start"])
+
+    def test_rejected_start_still_swallows_hotkey(self):
+        hk = Hotkey.parse("f9")
+        trig = KeyboardTrigger(hk, "hold", lambda: False, lambda: self.fail("stop"), lambda: None)
+        self.assertTrue(trig.handle(self.F9, True))
+        self.assertTrue(trig.handle(self.F9, False))
+        self.assertFalse(trig.handle(self.F9, False))
+
+    def test_reset_clears_active_and_held_state(self):
+        trig, calls = self.make("f9", mode="toggle")
+        trig.handle(self.F9, True)
+        trig.handle(self.F9, False)
+        trig.reset()
+        trig.handle(self.F9, True)
+        trig.handle(self.F9, False)
+        self.assertEqual(calls, ["start", "start"])
+
+
+class MouseTriggerTests(unittest.TestCase):
+    def test_mouse_hold_and_toggle(self):
+        calls, active = [], {"v": False}
+
+        def on_start():
+            calls.append("start")
+            active["v"] = True
+            return True
+
+        def on_stop():
+            calls.append("stop")
+            active["v"] = False
+
+        hk = Hotkey.parse("mouse.x1")
+        hold = MouseTrigger(hk, "hold", on_start, on_stop, lambda: calls.append("cancel"))
+        self.assertFalse(hold.handle("x2", True))
+        self.assertTrue(hold.handle("x1", True))
+        self.assertTrue(hold.handle("x1", False))
+        self.assertEqual(calls, ["start", "stop"])
+
+        calls.clear()
+        toggle = MouseTrigger(hk, "toggle", on_start, on_stop, lambda: calls.append("cancel"))
+        toggle.handle("x1", True)
+        toggle.handle("x1", False)
+        toggle.handle("x1", True)
+        toggle.handle("x1", False)
+        self.assertEqual(calls, ["start", "stop"])
+
+
+class CaptureTests(unittest.TestCase):
+    CTRL_L, CTRL_R, ALT_L, SHIFT_L, SPACE, F9 = 0xA2, 0xA3, 0xA4, 0xA0, 0x20, 0x78
+
+    def test_combo_capture(self):
+        cap = KeyCapture()
+        for vk in (self.CTRL_L, self.ALT_L):
+            self.assertEqual(cap.feed(vk, True), (False, None))
+        self.assertEqual(cap.feed(self.SPACE, True), (True, "ctrl+alt+space"))
+
+    def test_single_modifier_capture_on_release(self):
+        cap = KeyCapture()
+        self.assertEqual(cap.feed(self.CTRL_R, True), (False, None))
+        self.assertEqual(cap.feed(self.CTRL_R, False), (True, "ctrl_r"))
+
+    def test_escape_cancels_capture(self):
+        cap = KeyCapture()
+        cap.feed(self.CTRL_L, True)
+        self.assertEqual(cap.feed(VK_ESCAPE, True), (True, None))
+
+    def test_unknown_key_ignored_then_f9(self):
+        cap = KeyCapture()
+        self.assertEqual(cap.feed(0xE2, True), (False, None))  # OEM unknown keysym
+        self.assertEqual(cap.feed(self.F9, True), (True, "f9"))
+
+    def test_mouse_capture(self):
+        cap = MouseCapture()
+        self.assertEqual(cap.feed("x2", True), (True, "mouse.x2"))
+
+
+class ConfigTests(unittest.TestCase):
+    def test_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.json"
+            cfg = Config(hotkey="f9", mode="toggle", style="clean", insert_mode="type",
+                         restore_clipboard=False, mic="Windows WASAPI | Mic", energy_gate=False,
+                         gate_dbfs=-55.0)
+            save_config(cfg, p)
+            self.assertEqual(load_config(p), cfg)
+            self.assertNotIn("\r", p.read_text(encoding="utf-8"))
+
+    def test_missing_or_corrupt_file_returns_defaults(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.json"
+            self.assertEqual(load_config(p), Config())
+            p.write_text("{nope", encoding="utf-8")
+            self.assertEqual(load_config(p), Config())
+
+    def test_invalid_fields_fall_back_individually(self):
+        cfg = config_from_dict({
+            "hotkey": "ctrl+a+b", "mode": "sideways", "style": "clean", "insert_mode": "telepathy",
+            "restore_clipboard": "yes", "energy_gate": False, "gate_dbfs": 12, "mic": 5,
+        })
+        self.assertEqual(cfg.hotkey, "ctrl+alt+space")
+        self.assertEqual(cfg.mode, "hold")
+        self.assertEqual(cfg.style, "clean")
+        self.assertEqual(cfg.insert_mode, "paste")
+        self.assertTrue(cfg.restore_clipboard)
+        self.assertFalse(cfg.energy_gate)
+        self.assertEqual(cfg.gate_dbfs, -60.0)
+        self.assertEqual(cfg.mic, "")
+
+    def test_hotkey_is_canonicalized_on_load(self):
+        cfg = config_from_dict({"hotkey": "Shift+Ctrl+F9"})
+        self.assertEqual(cfg.hotkey, "ctrl+shift+f9")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.json"
+            p.write_text(json.dumps({"hotkey": "Ctrl+R"}), encoding="utf-8")
+            self.assertEqual(load_config(p).hotkey, "ctrl+r")
+            p.write_text(json.dumps({"hotkey": "CTRL_R"}), encoding="utf-8")
+            self.assertEqual(load_config(p).hotkey, "ctrl_r")
+
+
+class WinStructTests(unittest.TestCase):
+    def test_input_struct_size(self):
+        from lstt import inject
+
+        self.assertEqual(inject.ctypes.sizeof(inject.INPUT), 40)
+        self.assertEqual(inject.ctypes.sizeof(inject.KEYBDINPUT), 24)
+
+
+if __name__ == "__main__":
+    unittest.main()
