@@ -114,6 +114,17 @@ In Colab use `--backend hf --dtype bf16` (HF Transformers reference; reports dty
 under `data\export` (`--seed`/`--eval-fraction` control the deterministic holdout split). Reports
 land in `results\model_baseline` (gitignored).
 
+### Fine-tune pilot (Colab)
+
+1. Record 5–10 clips with the tray scratchpad (`data\clips`), then run
+   `uv run python training\export_dataset.py`.
+2. Build the private upload bundle: `uv run python training\make_colab_bundle.py` →
+   `data\colab\lstt-colab-bundle.zip` (code + dataset + fixture audio + converter).
+3. Upload the bundle and `training\colab.ipynb` to Colab (T4 GPU), run the cells: base BF16
+   accuracy/timing → LoRA → merge + BF16 GGUF → merged eval/compare → download results zip.
+   `training\train_lora.py` and `training\merge_export.py` also run standalone in the same layout.
+4. Extract the downloaded zip into `data\runs\pilot\` locally for `personal-BF16.gguf` + reports.
+
 ## Development
 
 ```powershell

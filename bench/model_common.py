@@ -262,7 +262,7 @@ class HFBackend:
     def __init__(self, model: str, dtype: str = "bf16", revision: str = HF_REVISION):
         self._model_arg = model
         self._dtype_name = dtype
-        self._revision = revision or None
+        self._revision = None if Path(model).exists() else (revision or None)
         self.device = "cpu"
         self.dtype = dtype
         self._torch = None

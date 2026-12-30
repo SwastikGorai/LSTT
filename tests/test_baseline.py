@@ -268,5 +268,107 @@ class CompareModelsTests(unittest.TestCase):
         self.assertFalse(result["timing"]["comparable"])
 
 
+class TrainingPipelineTests(unittest.TestCase):
+    def _export_fixture(self, root: Path) -> None:
+        export = root / "data" / "export"
+        (export / "audio").mkdir(parents=True)
+        (export / "audio" / "a.wav").write_bytes(b"RIFF")
+        (export / "manifest.jsonl").write_text(
+            json.dumps({"id": "a", "wav": "audio/a.wav", "text": "hello", "style": "verbatim"}) + "\n",
+            encoding="utf-8",
+        )
+        (export / "split.json").write_text(
+            json.dumps({"train_ids": ["a"], "eval_ids": [], "dataset_hash": "h"}), encoding="utf-8"
+        )
+        (export / "stats.json").write_text(json.dumps({"clips": 1}), encoding="utf-8")
+
+    def test_load_split_and_conversation(self):
+        from training import train_lora
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._export_fixture(root)
+            train, ev, split = train_lora.load_split(root / "data" / "export")
+            self.assertEqual((len(train), len(ev), split["dataset_hash"]), (1, 0, "h"))
+            conv = train_lora.build_conversation(train[0])
+            self.assertEqual(conv[0]["content"][0], {"type": "audio", "path": train[0]["path"]})
+            self.assertEqual(conv[0]["content"][1], {"type": "text", "language": "en", "transcript_mode": "verbatim"})
+            self.assertEqual(conv[1], {"role": "assistant", "content": "hello"})
+            (root / "data" / "export" / "split.json").write_text(
+                json.dumps({"train_ids": ["missing"], "eval_ids": []}), encoding="utf-8"
+            )
+            with self.assertRaises(ValueError):
+                train_lora.load_split(root / "data" / "export")
+
+    def test_colab_bundle_contents_and_notebook(self):
+        from training import make_colab_bundle
+
+        notebook = json.loads((ROOT / "training" / "colab.ipynb").read_text(encoding="utf-8"))
+        self.assertEqual(notebook["nbformat"], 4)
+        self.assertGreaterEqual(len(notebook["cells"]), 5)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._export_fixture(root)
+            for rel in (
+                "recordings/wav16k/Recording_2.wav",
+                "recordings/recordingTests.txt",
+                "results/heldout/monsoon_en_in/audio/m1.wav",
+            ):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_bytes(b"x")
+            (root / "results/heldout/monsoon_en_in/manifest.jsonl").write_text(
+                json.dumps({"id": "m1", "file": "audio/m1.wav", "text": "held"}) + "\n", encoding="utf-8"
+            )
+            (root / "bench/fixtures").mkdir(parents=True)
+            (root / "bench/fixtures/manifest.json").write_text(
+                json.dumps(
+                    {
+                        "recordings": [
+                            {
+                                "id": "Recording_2",
+                                "wav": "recordings/wav16k/Recording_2.wav",
+                                "text_ref": "recordings/recordingTests.txt#2",
+                            }
+                        ],
+                        "heldout_subset": {"monsoon_en_in": ["m1"]},
+                        "timing_ids": ["Recording_2"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for rel in (
+                "bench/model_common.py",
+                "bench/eval_model.py",
+                "bench/bench_model.py",
+                "bench/compare_models.py",
+                "training/train_lora.py",
+                "training/requirements-training.txt",
+                "build/fork/scripts/convert-cohere_v2.py",
+                "build/fork/scripts/lib/__init__.py",
+                "build/fork/scripts/lib/hf_source.py",
+                "build/fork/scripts/lib/gguf_common.py",
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("", encoding="utf-8")
+            out = make_colab_bundle.build_bundle(root)
+            self.assertEqual(out, root / "data" / "colab" / "lstt-colab-bundle.zip")
+            with zipfile.ZipFile(out) as zf:
+                names = set(zf.namelist())
+            for expected in (
+                "bench/eval_model.py",
+                "training/train_lora.py",
+                "data/export/manifest.jsonl",
+                "data/export/audio/a.wav",
+                "recordings/recordingTests.txt",
+                "recordings/wav16k/Recording_2.wav",
+                "results/heldout/monsoon_en_in/audio/m1.wav",
+                "third_party/convert-cohere_v2.py",
+                "third_party/lib/gguf_common.py",
+            ):
+                self.assertIn(expected, names)
+            self.assertEqual(sum(1 for n in names if n == "recordings/recordingTests.txt"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
