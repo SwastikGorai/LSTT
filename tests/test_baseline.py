@@ -116,6 +116,10 @@ class FixtureAndWerTests(unittest.TestCase):
         self.assertEqual(mc.wer_counts("a b c", "a b")["D"], 1)
         self.assertEqual(mc.wer_counts("hello_world", "hello world")["errors"], 0)
         self.assertEqual(mc.normalize("Fast API, v2.4.1!"), "fast api v2 4 1")
+        from types import SimpleNamespace
+
+        self.assertEqual(mc.sequence_ids(SimpleNamespace(sequences=[1, 2])), [1, 2])
+        self.assertEqual(mc.sequence_ids([3, 4]), [3, 4])
 
     def test_fixture_loader_synthetic_root(self):
         import model_common as mc

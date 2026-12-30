@@ -299,7 +299,7 @@ class HFBackend:
         with self._torch.inference_mode():
             out = self._model.generate(**inputs)
         chunk_index = inputs["audio_chunk_index"] if "audio_chunk_index" in inputs else None
-        decoded = self._processor.decode(out.sequences, skip_special_tokens=True, audio_chunk_index=chunk_index)
+        decoded = self._processor.decode(sequence_ids(out), skip_special_tokens=True, audio_chunk_index=chunk_index)
         if isinstance(decoded, (list, tuple)):
             decoded = decoded[0]
         return str(decoded).strip(), {}
@@ -314,6 +314,11 @@ class HFBackend:
         if self._torch is None or self.device != "cuda":
             return None
         return self._torch.cuda.max_memory_allocated() / (1024 * 1024)
+
+
+def sequence_ids(out):
+    """transformers generate() may return a Tensor or a GenerateOutput (with .sequences)."""
+    return out.sequences if hasattr(out, "sequences") else out
 
 
 def make_backend(model: str, backend: str, dtype: str, revision: str):
