@@ -371,6 +371,28 @@ class TrainingPipelineTests(unittest.TestCase):
             self.assertEqual(me.hf_to_original_key(hf_key), orig_key)
         self.assertIsNone(me.hf_to_original_key("proj_out.weight"))
 
+    def test_best_checkpoint_rule(self):
+        from training.train_lora import is_better_checkpoint, is_better_val, word_errors
+
+        self.assertTrue(is_better_val(0.3, None))
+        self.assertTrue(is_better_val(0.2, 0.3))
+        self.assertFalse(is_better_val(0.3, 0.3))
+        self.assertFalse(is_better_val(0.4, 0.3))
+        self.assertFalse(is_better_val(None, 0.3))
+        self.assertFalse(is_better_val(float("nan"), 0.3))
+
+        self.assertEqual(word_errors("Hello, world!", "hello word"), (1, 2))
+        self.assertEqual(word_errors("hello_world", "hello world"), (0, 2))
+        # WER primary: fewer errors beats lower val_loss (the epoch-1 no-op problem).
+        best = {"errors": 4, "words": 49, "val_loss": 0.23}
+        self.assertTrue(is_better_checkpoint(1, 49, 0.76, best))
+        self.assertFalse(is_better_checkpoint(4, 49, 0.30, best))  # tie WER, worse val_loss
+        self.assertFalse(is_better_checkpoint(5, 49, 0.20, best))  # worse WER despite better loss
+        # Fallback when WER is unavailable / select_by=loss.
+        self.assertTrue(is_better_checkpoint(None, 0, 0.20, {"val_loss": 0.30}))
+        self.assertTrue(is_better_checkpoint(4, 49, 0.30, None, select_by="wer"))
+        self.assertFalse(is_better_checkpoint(1, 49, 0.76, best, select_by="loss"))
+
     def test_converter_compat_patch(self):
         from training.convert_compat import patch_converter_source
 

@@ -4,12 +4,74 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
+import re
+import shutil
 import time
+import wave
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HF_REVISION = "f99c59783033a47d6258fc658ed64b6e5be9c2de"
+
+
+def is_better_val(val_loss: float | None, best_val: float | None) -> bool:
+    """True when val_loss is a new finite best; no eval clips/NaN never replace current best."""
+    if val_loss is None or not math.isfinite(val_loss):
+        return False
+    return best_val is None or val_loss < best_val
+
+
+def _norm_words(text: str) -> list[str]:
+    return re.sub(r"[^\w\s]", " ", (text or "").lower().replace("_", " ")).split()
+
+
+def word_errors(ref: str, hyp: str) -> tuple[int, int]:
+    """Return (word edit errors, reference words) via Levenshtein DP (same normalization as eval)."""
+    a, b = _norm_words(ref), _norm_words(hyp)
+    n, m = len(a), len(b)
+    dp = list(range(m + 1))
+    for i in range(1, n + 1):
+        prev, dp[0] = dp[0], i
+        for j in range(1, m + 1):
+            cur = dp[j]
+            cost = prev if a[i - 1] == b[j - 1] else prev + 1
+            dp[j] = min(cost, dp[j - 1] + 1, dp[j] + 1)
+            prev = cur
+    return dp[m], n
+
+
+def is_better_checkpoint(
+    errors: int | None,
+    words: int,
+    val_loss: float | None,
+    best: dict | None,
+    *,
+    select_by: str = "wer",
+) -> bool:
+    """Pick lowest held-out WER; ties (or --select-by loss) fall back to lower finite val_loss."""
+    if select_by == "loss" or errors is None or words <= 0:
+        return is_better_val(val_loss, best.get("val_loss") if best else None)
+    if best is None:
+        return True
+    best_errors, best_words = best.get("errors"), best.get("words")
+    if best_errors is None or not best_words:
+        return True
+    left, right = errors * best_words, best_errors * words
+    if left != right:
+        return left < right
+    return is_better_val(val_loss, best.get("val_loss"))
+
+
+def _read_wav(path: Path):
+    import numpy as np
+
+    with wave.open(str(path), "rb") as w:
+        if (w.getnchannels(), w.getsampwidth(), w.getframerate()) != (1, 2, 16000):
+            raise ValueError(f"{path}: expected 16 kHz mono PCM16 WAV")
+        pcm = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
+        return np.ascontiguousarray(pcm)
 
 
 def load_split(data_dir: Path) -> tuple[list[dict], list[dict], dict]:
@@ -91,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dtype", choices=("fp16", "bf16"), default="fp16")
     ap.add_argument("--target-modules", choices=("all", "decoder"), default="all")
     ap.add_argument("--use-dora", action="store_true")
+    ap.add_argument("--select-by", choices=("wer", "loss"), default="wer")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args(argv)
 
@@ -173,6 +236,37 @@ def main(argv: list[str] | None = None) -> int:
         model.train()
         return sum(losses) / len(losses)
 
+    def eval_wer() -> tuple[int, int] | None:
+        """Held-out personal WER via generation (selection metric; merged BF16 no-op early epochs lose on WER)."""
+        if not eval_clips:
+            return None
+        try:
+            model.eval()
+            total_err = total_words = 0
+            with torch.inference_mode():
+                for rec in eval_clips:
+                    pcm = _read_wav(Path(rec["path"]))
+                    inputs = processor.apply_transcription_request(
+                        pcm, language="en", transcript_mode=rec.get("style") or "verbatim"
+                    )
+                    inputs = inputs.to(device, dtype=model.dtype)
+                    with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
+                        out = model.generate(**inputs)
+                    sequences = out.sequences if hasattr(out, "sequences") else out
+                    chunk = inputs["audio_chunk_index"] if "audio_chunk_index" in inputs else None
+                    decoded = processor.decode(sequences, skip_special_tokens=True, audio_chunk_index=chunk)
+                    if isinstance(decoded, (list, tuple)):
+                        decoded = decoded[0]
+                    err, n_words = word_errors(rec["text"], str(decoded).strip())
+                    total_err += err
+                    total_words += n_words
+            model.train()
+            return total_err, total_words
+        except Exception as exc:  # noqa: BLE001
+            print(f"[train] warning: held-out WER eval failed ({exc}); falling back to val_loss", flush=True)
+            model.train()
+            return None
+
     provenance = {
         "schema": 1,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -211,6 +305,8 @@ def main(argv: list[str] | None = None) -> int:
 
     model.train()
     global_step = 0
+    best: dict | None = None
+    best_adapter = out_dir / "best_adapter"
     for epoch in range(1, args.epochs + 1):
         order = list(train_clips)
         random.Random(args.seed + epoch).shuffle(order)
@@ -249,12 +345,24 @@ def main(argv: list[str] | None = None) -> int:
             global_step += 1
         train_loss = sum(epoch_losses) / max(1, len(epoch_losses))
         val_loss = eval_mean_loss()
+        val_wer = eval_wer() if args.select_by == "wer" else None
+        errors, words = val_wer if val_wer is not None else (None, 0)
+        improved = is_better_checkpoint(errors, words, val_loss, best, select_by=args.select_by)
+        if improved:
+            best = {"epoch": epoch, "errors": errors, "words": words, "val_loss": val_loss}
+            if best_adapter.exists():
+                shutil.rmtree(best_adapter)
+            model.save_pretrained(best_adapter)
         sec = time.perf_counter() - t0
         rec_line = {
             "epoch": epoch,
             "step": global_step,
             "train_loss": round(train_loss, 5),
             "val_loss": round(val_loss, 5) if val_loss is not None else None,
+            "val_wer_pct": round(errors / words * 100.0, 2) if errors is not None and words else None,
+            "val_errors": errors,
+            "val_words": words,
+            "best": improved,
             "sec": round(sec, 1),
         }
         with metrics_path.open("a", encoding="utf-8") as f:
@@ -264,10 +372,29 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[train] epoch {epoch}/{args.epochs} {rec_line}", flush=True)
 
     model.save_pretrained(out_dir / "adapter")
+    if best is None:
+        # No eval clips: select the final adapter as best.
+        if best_adapter.exists():
+            shutil.rmtree(best_adapter)
+        shutil.copytree(out_dir / "adapter", best_adapter)
+        best = {"epoch": args.epochs, "errors": None, "words": 0, "val_loss": None}
+        provenance["select_strategy"] = "final epoch (no held-out eval clips)"
+    elif args.select_by == "wer" and best.get("errors") is not None:
+        provenance["select_strategy"] = "lowest held-out WER (ties: lower val_loss)"
+    else:
+        provenance["select_strategy"] = "lowest val_loss on held-out eval clips"
+    provenance["best_epoch"] = best["epoch"]
+    provenance["best_val_loss"] = round(best["val_loss"], 5) if best.get("val_loss") is not None else None
+    provenance["best_val_errors"] = best.get("errors")
+    provenance["best_val_words"] = best.get("words")
     provenance["final_step"] = global_step
     provenance["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     (out_dir / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
-    print(f"[train] saved adapter -> {out_dir / 'adapter'}", flush=True)
+    print(
+        f"[train] saved adapter -> {out_dir / 'adapter'} | best_adapter -> epoch {best['epoch']} "
+        f"(val_wer={best.get('errors')}/{best.get('words')}, val_loss={best.get('val_loss')})",
+        flush=True,
+    )
     return 0
 
 

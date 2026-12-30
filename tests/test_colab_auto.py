@@ -104,6 +104,7 @@ class ColabAutoTests(unittest.TestCase):
         self.assertIn('"--epochs", "3"', codes["train_lora"])
         self.assertIn('"--rank", "4"', codes["train_lora"])
         self.assertIn('"--lr", "2e-4"', codes["train_lora"])
+        self.assertIn("best_adapter", codes["merge_convert"])
         self.assertIn("files.download", codes["bundle_results"])
         no_dl = dict(ca.build_cells(ca.TrainConfig(trigger_download=False)))
         self.assertNotIn("files.download", no_dl["bundle_results"])

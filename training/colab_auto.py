@@ -301,7 +301,7 @@ if not torch.cuda.is_available():
     )
     merge = (
         'run("training/merge_export.py", "--base-model", BASE_MODEL, "--revision", REVISION, '
-        '"--adapter", RUN_DIR / "adapter", "--out-dir", RUN_DIR, '
+        '"--adapter", RUN_DIR / "best_adapter", "--out-dir", RUN_DIR, '
         '"--converter", ROOT / "third_party/convert-cohere_v2.py", "--repo-id", BASE_MODEL, '
         '"--name", "personal")'
     )
