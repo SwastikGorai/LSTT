@@ -44,56 +44,12 @@ def gate_decision(
     return True, "ok"
 
 
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
+def split_paragraphs(text: str) -> list[str]:
+    """User-supplied paragraphs only: one non-empty line = one paragraph (blank lines ignored).
 
-
-def split_for_reading(text: str, max_chars: int = 200) -> list[str]:
-    """Split pasted text into short read-aloud segments (sentences merged up to max_chars)."""
-    max_chars = max(20, int(max_chars))
-    segments: list[str] = []
-    for block in re.split(r"\n\s*\n", text or ""):
-        block = " ".join(block.split())
-        if not block:
-            continue
-        pieces: list[str] = []
-        for sentence in _SENTENCE_SPLIT_RE.split(block):
-            sentence = sentence.strip()
-            if not sentence:
-                continue
-            if len(sentence) <= max_chars:
-                pieces.append(sentence)
-                continue
-            cur = ""
-            for word in sentence.split():
-                while len(word) > max_chars:
-                    if cur:
-                        pieces.append(cur)
-                        cur = ""
-                    pieces.append(word[:max_chars])
-                    word = word[max_chars:]
-                if not word:
-                    continue
-                if not cur:
-                    cur = word
-                elif len(cur) + 1 + len(word) <= max_chars:
-                    cur += " " + word
-                else:
-                    pieces.append(cur)
-                    cur = word
-            if cur:
-                pieces.append(cur)
-        cur = ""
-        for piece in pieces:
-            if not cur:
-                cur = piece
-            elif len(cur) + 1 + len(piece) <= max_chars:
-                cur += " " + piece
-            else:
-                segments.append(cur)
-                cur = piece
-        if cur:
-            segments.append(cur)
-    return segments
+    Never splits inside a paragraph; the user decides paragraph boundaries.
+    """
+    return [" ".join(line.split()) for line in (text or "").splitlines() if line.strip()]
 
 
 def _norm_word(token: str) -> str:

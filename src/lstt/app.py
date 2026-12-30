@@ -33,7 +33,7 @@ from .inject import (
     get_foreground_window,
     insert_text,
 )
-from .textutil import gate_decision, split_for_reading, strip_repetition_loop
+from .textutil import gate_decision, split_paragraphs, strip_repetition_loop
 
 log = logging.getLogger("lstt.app")
 
@@ -527,18 +527,19 @@ class SettingsDialog:
             pass
 
 
-MAX_SEGMENT_CHARS = 200
+MAX_PARAGRAPH_WORDS = 60
+MAX_PARAGRAPH_CHARS = 420
 MAX_RECORD_SECONDS = 30.0
 MIN_RECORD_SECONDS = 0.25
 
 
 class ScratchpadDialog:
-    """Two-step calibration: paste text, then read each segment aloud to save local training pairs."""
+    """Two-step calibration: user pastes 8-10 paragraphs, reads each aloud to save local training pairs."""
 
     def __init__(self, app: LsttApp):
         self.app = app
         self._closed = False
-        self._segments: list[str] = []
+        self._paragraphs: list[str] = []
         self._index = 0
         self._clip = None
         self._wav: bytes | None = None
@@ -569,14 +570,14 @@ class ScratchpadDialog:
         self.step1.grid(row=0, column=0, sticky="nsew")
         ttk.Label(
             self.step1,
-            text="Step 1 — paste the text you want to dictate later",
+            text="Step 1 — paste 8–10 different paragraphs",
             font=("Segoe UI", 11, "bold"),
         ).grid(row=0, column=0, sticky="w")
         ttk.Label(
             self.step1,
-            text="Paste a paragraph or your own sentences, including names and technical terms you use. "
-            "We'll split it into short segments (~200 characters) for you to read aloud in step 2, "
-            "and save each recording with its text as a local training pair.",
+            text="Paste 8–10 different paragraphs — one paragraph per line (blank lines are ignored), using your "
+            "own words, names and technical terms. Each paragraph is recorded as-is: we never split it. "
+            "Keep each paragraph under ~60 words so it fits the 30 s recording limit.",
             wraplength=560,
             justify="left",
             foreground="#555555",
@@ -599,7 +600,7 @@ class ScratchpadDialog:
         )
         ttk.Label(
             self.step2,
-            text="Read this text aloud, then click Record and stop when you're done.",
+            text="Read this paragraph aloud, then click Record and stop when you're done.",
             foreground="#555555",
         ).grid(row=1, column=0, sticky="w", pady=(4, 6))
         self.segment_text = tk.Text(
@@ -640,37 +641,58 @@ class ScratchpadDialog:
     def _start_reading(self) -> None:
         if self._closed:
             return
-        segments = split_for_reading(self.paste_text.get("1.0", "end-1c"), max_chars=MAX_SEGMENT_CHARS)
-        if not segments:
-            messagebox.showwarning("Nothing to read", "Paste some text first.", parent=self.win)
+        paragraphs = split_paragraphs(self.paste_text.get("1.0", "end-1c"))
+        if not paragraphs:
+            messagebox.showwarning("Nothing to read", "Paste 8–10 paragraphs first (one per line).", parent=self.win)
             return
-        self._segments = segments
+        too_long = [
+            i + 1
+            for i, p in enumerate(paragraphs)
+            if len(p.split()) > MAX_PARAGRAPH_WORDS or len(p) > MAX_PARAGRAPH_CHARS
+        ]
+        if too_long:
+            nums = ", ".join(str(i) for i in too_long)
+            messagebox.showwarning(
+                "Paragraph too long",
+                f"Paragraph {nums} is too long to read within 30 s. Split it into shorter paragraphs yourself "
+                "(one paragraph per line) and try again — the app does not split paragraphs.",
+                parent=self.win,
+            )
+            return
+        if len(paragraphs) < 8 and not messagebox.askyesno(
+            "Fewer than 8 paragraphs",
+            f"You pasted {len(paragraphs)} paragraph(s). 8–10 different paragraphs are recommended for a pilot.\n\n"
+            "Continue anyway?",
+            parent=self.win,
+        ):
+            return
+        self._paragraphs = paragraphs
         self._index = 0
         self._saved = 0
         self._saved_s = 0.0
         self.step1.grid_remove()
         self.step3.grid_remove()
         self.step2.grid()
-        self._show_segment()
+        self._show_paragraph()
 
-    def _show_segment(self) -> None:
+    def _show_paragraph(self) -> None:
         self._stop_sound()
         self._clip = None
         self._recording = False
-        self.progress_var.set(f"Segment {self._index + 1} of {len(self._segments)}")
+        self.progress_var.set(f"Paragraph {self._index + 1} of {len(self._paragraphs)}")
         self.segment_text.configure(state="normal")
         self.segment_text.delete("1.0", "end")
-        self.segment_text.insert("1.0", self._segments[self._index])
+        self.segment_text.insert("1.0", self._paragraphs[self._index])
         self.segment_text.configure(state="disabled")
         self._set_recorded_ui(False)
-        self.record_status.set("Click Record, read the text above, then stop.")
+        self.record_status.set("Click Record, read the paragraph above, then stop.")
 
     def _advance(self) -> None:
         self._index += 1
-        if self._index >= len(self._segments):
+        if self._index >= len(self._paragraphs):
             self._show_summary()
         else:
-            self._show_segment()
+            self._show_paragraph()
 
     def _show_summary(self) -> None:
         self._stop_sound()
@@ -685,7 +707,7 @@ class ScratchpadDialog:
         )
 
     def _restart(self) -> None:
-        self._segments = []
+        self._paragraphs = []
         self._index = 0
         self._clip = None
         self._saved = 0
@@ -765,7 +787,12 @@ class ScratchpadDialog:
             return
         self._clip = pcm
         self._set_recorded_ui(True)
-        self.record_status.set(f"Recorded {duration:.1f} s — play it back or save.")
+        if duration >= MAX_RECORD_SECONDS - 0.1:
+            self.record_status.set(
+                f"Recorded {duration:.1f} s — hit the {MAX_RECORD_SECONDS:.0f} s limit; re-record if you didn't finish."
+            )
+        else:
+            self.record_status.set(f"Recorded {duration:.1f} s — play it back or save.")
 
     def _abort_recording(self) -> None:
         if self._recording:
@@ -798,7 +825,7 @@ class ScratchpadDialog:
     def _save_and_next(self) -> None:
         if self._clip is None:
             return
-        text = self._segments[self._index]
+        text = self._paragraphs[self._index]
         duration = len(self._clip) / 16000.0
         try:
             pair = training_store.save_pair(

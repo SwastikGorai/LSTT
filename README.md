@@ -13,9 +13,9 @@ Audio and text never leave the machine.
   unsupported models; English, verbatim or clean transcript
 - Paste with clipboard restore, or Unicode typing; rich clipboards are preserved by typing
 - Energy gate for silence, repetition-loop guard, optional experimental live preview
-- Personalization (opt-in, local): **Personalize (scratchpad)…** in the tray menu takes text you
-  paste, splits it into short segments, and records you reading them aloud to save local
-  `(audio, text)` training pairs — no find-and-replace tricks
+- Personalization (opt-in, local): **Personalize (scratchpad)…** in the tray menu takes 8–10
+  different paragraphs you paste (one per line), records you reading each paragraph as-is (no
+  app-side splitting), and saves local `(audio, text)` training pairs — no find-and-replace tricks
 - Tray app with a settings dialog; the model is external: first run downloads the official Q8_0
   GGUF (~503 MB, SHA-256 verified, resumable) or lets you pick any compatible `.gguf`
 - Self-contained Windows build and per-user installer; the model is not bundled

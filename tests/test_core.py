@@ -18,7 +18,7 @@ from lstt.hotkeys import (
     MouseCapture,
     MouseTrigger,
 )
-from lstt.textutil import frame_rms_dbfs, gate_decision, split_for_reading, strip_repetition_loop
+from lstt.textutil import frame_rms_dbfs, gate_decision, split_paragraphs, strip_repetition_loop
 
 
 class TextUtilTests(unittest.TestCase):
@@ -870,32 +870,23 @@ class TrainingStoreTests(unittest.TestCase):
             self.assertEqual(store.list_pairs(), [])
 
 
-class ReadingSplitTests(unittest.TestCase):
-    def test_empty_and_short_text(self):
-        self.assertEqual(split_for_reading(""), [])
-        self.assertEqual(split_for_reading("  \n\n  "), [])
-        short = "Hello world. This is one short paragraph."
-        self.assertEqual(split_for_reading(short), [short])
-        self.assertEqual(split_for_reading("A.\nB."), ["A. B."])
-        self.assertEqual(split_for_reading("A.\n\nB."), ["A.", "B."])
+class ParagraphSplitTests(unittest.TestCase):
+    def test_empty_and_single_paragraph(self):
+        self.assertEqual(split_paragraphs(""), [])
+        self.assertEqual(split_paragraphs("  \n\n  "), [])
+        long_para = "First sentence. Second sentence. " * 20
+        self.assertEqual(split_paragraphs(long_para), [long_para.strip()])
 
-    def test_sentences_split_and_merge_within_limit(self):
+    def test_one_paragraph_per_non_empty_line(self):
+        self.assertEqual(split_paragraphs("A.\nB."), ["A.", "B."])
+        self.assertEqual(split_paragraphs("A.\n\nB.\n  \nC."), ["A.", "B.", "C."])
         self.assertEqual(
-            split_for_reading("First sentence. Second sentence.", max_chars=20),
-            ["First sentence.", "Second sentence."],
-        )
-        self.assertEqual(
-            split_for_reading("First sentence. Second sentence.", max_chars=40),
-            ["First sentence. Second sentence."],
+            split_paragraphs("  hello   world  \n\tsecond   paragraph "), ["hello world", "second paragraph"]
         )
 
-    def test_long_text_and_long_word_limits(self):
-        long_text = " ".join(f"word{i}" for i in range(120)) + "."
-        segments = split_for_reading(long_text, max_chars=40)
-        self.assertGreater(len(segments), 3)
-        self.assertTrue(all(len(s) <= 40 for s in segments))
-        self.assertEqual(" ".join(segments).split(), long_text.split())
-        self.assertEqual(split_for_reading("a" * 50, max_chars=20), ["a" * 20, "a" * 20, "a" * 10])
+    def test_never_splits_within_a_line(self):
+        para = "Short lead. " + " ".join(f"word{i}" for i in range(80)) + "."
+        self.assertEqual(split_paragraphs(para), [para])
 
 
 if __name__ == "__main__":
