@@ -46,10 +46,12 @@ uv run lstt
 ```
 
 The default shortcut is `Ctrl+Alt+Space` (hold). Settings are in the tray menu. Config and log live
-in `%APPDATA%\lstt`, models in `%LOCALAPPDATA%\lstt\models`, and saved scratchpad pairs in
-`%LOCALAPPDATA%\lstt\training\clips` (override with `LSTT_CONFIG_DIR` / `LSTT_MODELS_DIR` /
-`LSTT_TRAINING_DIR`). Each pair is `<id>.wav` (16 kHz mono PCM16) + `<id>.json` (`text` = pasted
-target, `source: "scratchpad"`), stays local, and is deleted by removing its two files.
+in `%APPDATA%\lstt`; models live in `models\` from a source checkout (or
+`%LOCALAPPDATA%\lstt\models` in the installed app); saved scratchpad pairs go to `data\clips` from a
+source checkout (or `%LOCALAPPDATA%\lstt\training\clips` in the installed app). Override with
+`LSTT_CONFIG_DIR` / `LSTT_MODELS_DIR` / `LSTT_TRAINING_DIR`. Each pair is `<id>.wav` (16 kHz mono
+PCM16) + `<id>.json` (`text` = pasted target, `source: "scratchpad"`), stays local, and is deleted
+by removing its two files.
 
 ## Build
 
@@ -93,6 +95,24 @@ engine\build\lstt_engine.exe --model <gguf> --shaders <dir> --serve   # persiste
 bandwidth, LDS, dispatch latency). `bench/fetch_heldout.py` and `bench/eval_heldout.py` build and score
 the held-out WER subsets (the eval script needs jiwer: `uv run --with jiwer python bench\eval_heldout.py`).
 More details are in `engine/README.md` and the comment blocks at the top of `engine/src/main.cpp`.
+
+## Model baselines (before/after fine-tuning)
+
+Three stable scripts compare any model on a fixed fixture set (`bench/fixtures/manifest.json`:
+4 local recordings + 20 Monsoon + 20 Svarah + personal held-out clips from `data\export`):
+
+```powershell
+uv run python bench\eval_model.py --model <gguf> --backend custom --tag base_q8_custom   # WER + diffs
+uv run python bench\bench_model.py --model <gguf> --backend custom --tag base_q8_custom # load + warm p50/p95 + RTFx
+uv run python bench\compare_models.py --base results\model_baseline\eval_base.json `
+  --candidate results\model_baseline\eval_personal.json --base-timing ... --candidate-timing ... `
+  --label-base base --label-candidate personal
+```
+
+In Colab use `--backend hf --dtype bf16` (HF Transformers reference; reports dtype/GPU/VRAM).
+`training\export_dataset.py` validates `data\clips` and writes the train/eval bundle + `dataset.zip`
+under `data\export` (`--seed`/`--eval-fraction` control the deterministic holdout split). Reports
+land in `results\model_baseline` (gitignored).
 
 ## Development
 

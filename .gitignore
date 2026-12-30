@@ -16,4 +16,5 @@ wheels/
 /recordings
 /models
 /results
+/data
 /transcribe-native-windows-x86_64-cpu-vulkan

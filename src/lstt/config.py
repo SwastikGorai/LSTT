@@ -60,10 +60,12 @@ def models_dir() -> Path:
 
 
 def training_dir() -> Path:
-    """Per-user training pairs (survive upgrades/uninstall); override with LSTT_TRAINING_DIR."""
+    """Training data root: repo data/ from checkout, per-user when frozen; LSTT_TRAINING_DIR overrides."""
     override = os.environ.get("LSTT_TRAINING_DIR")
     if override:
         return Path(override)
+    if not getattr(sys, "frozen", False):
+        return ROOT / "data"
     base = os.environ.get("LOCALAPPDATA")
     return (Path(base) if base else Path.home() / "AppData" / "Local") / "lstt" / "training"
 

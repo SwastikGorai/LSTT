@@ -370,6 +370,16 @@ class ConfigTests(unittest.TestCase):
             mock.patch.dict(os.environ, {"LSTT_MODELS_DIR": td}),
         ):
             self.assertEqual(config_mod.default_model_path(), Path(td) / config_mod.DEFAULT_MODEL_NAME)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LSTT_TRAINING_DIR", None)
+            self.assertEqual(config_mod.training_dir(), config_mod.ROOT / "data")
+            with mock.patch.dict(os.environ, {"LSTT_TRAINING_DIR": td}):
+                self.assertEqual(config_mod.training_dir(), Path(td))
+            with (
+                mock.patch.object(sys, "frozen", True, create=True),
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": td}),
+            ):
+                self.assertEqual(config_mod.training_dir(), Path(td) / "lstt" / "training")
 
 
 class WinStructTests(unittest.TestCase):
