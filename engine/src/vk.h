@@ -26,6 +26,7 @@ struct Buf {
     VkBuffer buf = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkDeviceSize size = 0;
+    void* mapped = nullptr;
 };
 
 struct Bind {
@@ -64,6 +65,10 @@ class VkCtx {
     PFN_vkGetPipelineExecutableInternalRepresentationsKHR pfnExecReps = nullptr;
     uint32_t qidx = 0;
     std::vector<std::string> profNames;
+    // every makeBuf/makeMappedBuf is tracked so --serve can recycle a request's buffers between
+    // utterances (freePool = buffers from earlier requests; smallest fitting buffer is reused).
+    mutable std::vector<Buf> trackedBufs;
+    mutable std::vector<Buf> freePool;
 
     static constexpr int kBindings = 8;
     static constexpr uint32_t kPushSize = 32;
@@ -238,8 +243,27 @@ class VkCtx {
         VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &descPool));
     }
 
+    Buf takePooled(size_t bytes, bool mapped) const {
+        size_t best = SIZE_MAX, bestSize = SIZE_MAX;
+        for (size_t i = 0; i < freePool.size(); ++i) {
+            const Buf& c = freePool[i];
+            if ((c.mapped != nullptr) == mapped && c.size >= bytes && c.size < bestSize) {
+                best = i;
+                bestSize = c.size;
+            }
+        }
+        if (best == SIZE_MAX) return Buf{};
+        Buf b = freePool[best];
+        freePool[best] = freePool.back();
+        freePool.pop_back();
+        trackedBufs.push_back(b);
+        return b;
+    }
+
     Buf makeBuf(size_t bytes) const {
-        Buf b{};
+        Buf b = takePooled(bytes, false);
+        if (b.buf) return b;
+        b = Buf{};
         b.size = bytes;
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size = bytes;
@@ -254,12 +278,18 @@ class VkCtx {
         ai.memoryTypeIndex = find_mem(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         VK_CHECK(vkAllocateMemory(dev, &ai, nullptr, &b.mem));
         VK_CHECK(vkBindBufferMemory(dev, b.buf, b.mem, 0));
+        trackedBufs.push_back(b);
         return b;
     }
 
     // Host-visible coherent buffer that stays mapped (for small dynamic params / readbacks).
     Buf makeMappedBuf(size_t bytes, void** mapped) const {
-        Buf b{};
+        Buf b = takePooled(bytes, true);
+        if (b.buf) {
+            if (mapped) *mapped = b.mapped;
+            return b;
+        }
+        b = Buf{};
         b.size = bytes;
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size = bytes;
@@ -283,14 +313,25 @@ class VkCtx {
         ai.memoryTypeIndex = idx;
         VK_CHECK(vkAllocateMemory(dev, &ai, nullptr, &b.mem));
         VK_CHECK(vkBindBufferMemory(dev, b.buf, b.mem, 0));
-        VK_CHECK(vkMapMemory(dev, b.mem, 0, bytes, 0, mapped));
+        void* p = nullptr;
+        VK_CHECK(vkMapMemory(dev, b.mem, 0, bytes, 0, &p));
+        if (mapped) *mapped = p;
+        b.mapped = p;
+        trackedBufs.push_back(b);
         return b;
     }
 
     void destroyBuf(Buf& b) const {
         if (b.buf) vkDestroyBuffer(dev, b.buf, nullptr);
+        if (b.mapped && b.mem) vkUnmapMemory(dev, b.mem);
         if (b.mem) vkFreeMemory(dev, b.mem, nullptr);
         b = Buf{};
+    }
+
+    size_t allocMark() const { return trackedBufs.size(); }
+    void freeBufsFrom(size_t mark) const {
+        for (size_t i = mark; i < trackedBufs.size(); ++i) freePool.push_back(trackedBufs[i]);
+        trackedBufs.resize(mark);
     }
 
     void upload(const Buf& dst, const void* src, size_t bytes) const {

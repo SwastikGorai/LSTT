@@ -34,11 +34,17 @@
 //        - --timing-json / --timing-runs emit stage timings (mel, upload, graph record, encode,
 //          crosskv, prefill, decode, tokenizer, wall) with fingerprint + p50/p95/min/max.
 //        - --pipe-info queries VK_KHR_pipeline_executable_properties stats/ISA if the driver exposes them.
-//   measured now (encode+decode+crosskv, warm): Recording_2 ~37 ms (stock 126), Recording_3 ~70 (217),
-//   Recording_4 ~129 (307), Recording ~229 (576); + mel 2.5/12.7 ms. encoder parity 48/48, 12/12
+//   measured now (encode+decode+crosskv, warm): Recording_2 ~34 ms (stock 126), Recording_3 ~67 (217),
+//   Recording_4 ~125 (307), Recording ~226 (576); + mel 2.6/9.3 ms. encoder parity 48/48, 12/12
 //   transcripts byte-identical.
-//   (earlier m3 numbers: 4.67s ~51 ms, 34.8s ~235 ms; stock 126 / 576 ms)
-//   400 heldout clips (monsoon + svarah): wer same as stock (4.25% / 12.33%), 397/400 raw transcripts identical.
+//   round 4 (quick perf): shared-V + shuffle-softmax encoder attention (V loaded per tile, each query
+//   8-lane group computes max/sum with shfl_xor, exp once per key); decoder subgroup attn/reduce,
+//   fused dec qk norm+rope+kv write, fused residual+rmsnorm(+q8 for encoder), short-clip 32x64 gemm
+//   tile, -O3 -ffp-contract=off. --serve = persistent process for the tray app: loads model/weights/
+//   pipelines once, pools request buffers, JSON per request, cancel line aborts decode, accepts f32 wav.
+//   (earlier numbers: m3 4.67s ~51 ms, 34.8s ~235 ms, r3 37/228 ms; stock 126 / 576 ms)
+//   400 heldout clips (monsoon + svarah): wer same as stock (4.25% / 12.33%).
+//   --serve used by src/lstt/engine.py; stock transcribe.cpp stays the fallback for >35s / bad models.
 // flags: --decode runs the lm loop, --style clean|verbatim, --ref <dir> checks encoder tensors vs dumps,
 //        --profile prints per-op gpu ms, --runs N repeats encode, --device picks the vulkan device.
 // note: only nano geometry is hardcoded below (d=768, 24 enc layers, 4 dec layers, enc hd 96, dec hd 128),
@@ -62,10 +68,18 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <io.h>
+#endif
 
 #include "gguf.h"
 #include "mel.h"
@@ -159,8 +173,16 @@ static std::vector<float> load_wav16k(const std::string& path) {
         }
         p += 8 + len + (len & 1);
     }
-    if (fmt != 1 || ch != 1 || rate != 16000 || bits != 16 || !data_off)
-        throw std::runtime_error("wav must be 16 kHz mono s16 PCM");
+    const bool s16 = fmt == 1 && bits == 16;
+    const bool f32 = fmt == 3 && bits == 32;
+    if ((!s16 && !f32) || ch != 1 || rate != 16000 || !data_off)
+        throw std::runtime_error("wav must be 16 kHz mono s16 PCM or f32 WAV");
+    if (f32) {
+        const size_t n = data_len / 4;
+        std::vector<float> pcm(n);
+        std::memcpy(pcm.data(), d.data() + data_off, n * 4);
+        return pcm;
+    }
     const size_t n = data_len / 2;
     std::vector<float> pcm(n);
     for (size_t i = 0; i < n; ++i) {
@@ -269,6 +291,36 @@ static void rope_tables(float theta, int d, int n_pos, std::vector<float>& out) 
     }
 }
 
+static bool stdin_line_ready() {
+#ifdef _WIN32
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD avail = 0;
+    return h != INVALID_HANDLE_VALUE && h != nullptr &&
+           PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr) && avail > 0;
+#else
+    return false;
+#endif
+}
+
+static std::string json_escape(const std::string& in) {
+    std::string o;
+    o.reserve(in.size() + 8);
+    for (unsigned char c : in) {
+        if (c == '\\' || c == '"') {
+            o.push_back('\\');
+            o.push_back(char(c));
+        } else if (c == '\n') o += "\\n";
+        else if (c == '\r') o += "\\r";
+        else if (c == '\t') o += "\\t";
+        else if (c < 0x20) {
+            char b[8];
+            std::snprintf(b, sizeof(b), "\\u%04x", unsigned(c));
+            o += b;
+        } else o.push_back(char(c));
+    }
+    return o;
+}
+
 struct DebugBlock {
     Buf f1norm, f1sw, f1out, anorm, aout, cnorm, cout, f2norm, f2sw, f2out, out;
 };
@@ -284,7 +336,7 @@ int main(int argc, char** argv) {
         std::string model, wav, refDir, shaderDir = "engine/build/shaders", device = "5500M";
         double tol = 0.15;
         int runs = 3, timingRuns = 1;
-        bool prof = false, decode = false, f32gemm = false, singleStep = false, pipeInfo = false;
+        bool prof = false, decode = false, f32gemm = false, singleStep = false, pipeInfo = false, serve = false;
         std::string timingJson;
         std::string style = "verbatim";
         for (int i = 1; i < argc;) {
@@ -314,6 +366,11 @@ int main(int argc, char** argv) {
                 ++i;
                 continue;
             }
+            if (k == "--serve") {
+                serve = true;
+                ++i;
+                continue;
+            }
             const std::string v = argv[i + 1];
             if (k == "--model") model = v;
             else if (k == "--wav") wav = v;
@@ -328,6 +385,11 @@ int main(int argc, char** argv) {
             else throw std::runtime_error("unknown arg " + k);
             i += 2;
         }
+        if (serve) {
+            decode = true;
+            runs = 1;
+            timingRuns = 1;
+        }
         const double EPS = double(2.441406243836042e-10f);  // hp.enc_rms_eps (f32 promoted)
         const float EF = float(2.441406243836042e-10f);
         const int D = 768, FF = 2304, NL = 24, NH = 8, HD = 96, CSUB = 256;
@@ -339,7 +401,7 @@ int main(int argc, char** argv) {
                 ctx.dumpPipelineInfo(s);
             return 0;
         }
-        if (model.empty() || wav.empty()) throw std::runtime_error("need --model and --wav");
+        if (model.empty() || (!serve && wav.empty())) throw std::runtime_error("need --model and --wav (or --serve)");
         double t_stage = mark();
         ctx.init(shaderDir, device);
         add_time("vulkan_init", mark() - t_stage);
@@ -452,13 +514,70 @@ int main(int argc, char** argv) {
         g_gguf.data.shrink_to_fit();
         add_time("weights_upload", mark() - t_stage);
 
-        // ---- wav + mel ----
-        t_stage = mark();
-        const std::vector<float> pcm = load_wav16k(wav);
-        add_time("wav_load", mark() - t_stage);
-        std::vector<float> mel;
-        int T_mel = 0;
+        FILE* proto = nullptr;
+        if (serve) {
+#ifdef _WIN32
+            const int protoFd = _dup(_fileno(stdout));
+            if (protoFd < 0 || !(proto = _fdopen(protoFd, "wb"))) throw std::runtime_error("serve: dup stdout failed");
+            _dup2(_fileno(stderr), _fileno(stdout));
+#else
+            proto = stdout;
+#endif
+            std::setvbuf(proto, nullptr, _IONBF, 0);
+        }
         MelFrontend melFb;
+        Tokenizer baseTk;
+        baseTk.pieces = g_gguf.tok_tokens;
+        baseTk.types = g_gguf.tok_types;
+        baseTk.eos = g_gguf.eos_id;
+        if (baseTk.pieces.size() != 16384 || baseTk.types.size() != 16384)
+            throw std::runtime_error("tokenizer missing/short in GGUF");
+        if (serve) {
+            std::printf("serve mode: model loaded on %s\n", ctx.devName.c_str());
+            std::fprintf(proto, "{\"ready\":true,\"device\":\"%s\"}\n", json_escape(ctx.devName).c_str());
+            std::fflush(proto);
+        }
+        for (;;) {
+            std::string reqWav = wav, reqStyle = style;
+            if (serve) {
+                std::string line;
+                if (!std::getline(std::cin, line)) break;
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line == "quit") break;
+                if (line == "cancel") continue;
+                const size_t tab = line.find('\t');
+                if (tab == std::string::npos) {
+                    std::fprintf(proto, "{\"ok\":false,\"error\":\"bad request\"}\n");
+                    std::fflush(proto);
+                    continue;
+                }
+                reqStyle = line.substr(0, tab);
+                reqWav = line.substr(tab + 1);
+            }
+            wav = reqWav;
+            style = reqStyle;
+            if (wav.empty()) throw std::runtime_error("need --wav (or --serve)");
+            tstages.clear();
+            ctx.useCmd(0);
+            const size_t reqAllocBase = ctx.allocMark();
+            const double t_req0 = mark();
+            std::string out_text;
+            bool cancelled = false;
+            auto poll_cancel = [&]() {
+                if (!serve || cancelled) return cancelled;
+                if (!stdin_line_ready()) return false;
+                std::string l;
+                if (!std::getline(std::cin, l)) return false;
+                if (!l.empty() && l.back() == '\r') l.pop_back();
+                if (l == "cancel") cancelled = true;
+                return cancelled;
+            };
+            // ---- wav + mel ----
+            t_stage = mark();
+            const std::vector<float> pcm = load_wav16k(wav);
+            add_time("wav_load", mark() - t_stage);
+            std::vector<float> mel;
+            int T_mel = 0;
         for (int r = 0; r < timingRuns; ++r) {
             const double tm = mark();
             melFb.compute(pcm.data(), pcm.size(), mel, T_mel);
@@ -572,9 +691,10 @@ int main(int argc, char** argv) {
             pc.v[1] = N;
             pc.v[2] = K;
             pc.v[3] = bname.empty() ? 0u : 1u;
-            ctx.dispatch("gemm_q8a",
+            const bool shortM = M <= 64;
+            ctx.dispatch(shortM ? "gemm_q8a_m32" : "gemm_q8a",
                          {Bind{&qA, 0, 0}, W(wname), Bind{&Cout, 0, 0}, bname.empty() ? W(wname) : W(bname)}, pc.v, 16,
-                         divup(N, 64), divup(M, 64), 1, sync);
+                         divup(N, 64), shortM ? divup(M, 32) : divup(M, 64), 1, sync);
         };
         auto linear_q8_pre = [&](const Buf& A, const std::string& wname, const std::string& bname, const Buf& Cout,
                                  uint32_t M, uint32_t N, uint32_t K, bool sync = true) {
@@ -588,9 +708,10 @@ int main(int argc, char** argv) {
             pc.v[1] = N;
             pc.v[2] = K;
             pc.v[3] = bname.empty() ? 0u : 1u;
-            ctx.dispatch("gemm_q8a",
+            const bool shortM = M <= 64;
+            ctx.dispatch(shortM ? "gemm_q8a_m32" : "gemm_q8a",
                          {Bind{&qA, 0, 0}, W(wname), Bind{&Cout, 0, 0}, bname.empty() ? W(wname) : W(bname)}, pc.v, 16,
-                         divup(N, 64), divup(M, 64), 1, sync);
+                         divup(N, 64), shortM ? divup(M, 32) : divup(M, 64), 1, sync);
         };
         auto linear_f32 = [&](const Buf& A, const std::string& wname, const std::string& bname, const Buf& Cout,
                               uint32_t M, uint32_t N, uint32_t K) {
@@ -636,6 +757,24 @@ int main(int argc, char** argv) {
             pc.v[0] = count;
             pc.v[1] = fbits(scale);
             ctx.dispatch("residual", {Bind{&X, 0, 0}, Bind{&Y, 0, 0}}, pc.v, 8, divup(count, 256), 1, 1);
+        };
+        // residual into x + rmsnorm_q8(y/qA) in one dispatch (f32-gemm keeps the two-op path)
+        auto residual_norm_q8 = [&](const Buf& R, float scale, const std::string& wname, const Buf& H, uint32_t M,
+                                    uint32_t C) {
+            if (f32gemm) {
+                residual(x, R, M * C, scale);
+                rmsnorm(x, wname, H, M, C);
+            } else {
+                PC pc;
+                pc.v[0] = M;
+                pc.v[1] = C;
+                pc.v[2] = fbits(EF);
+                pc.v[3] = fbits(scale);
+                pc.v[4] = writeY;
+                ctx.dispatch("residual_rmsnorm_q8",
+                             {Bind{&x, 0, 0}, Bind{&R, 0, 0}, W(wname), Bind{&H, 0, 0}, Bind{&qA, 0, 0}}, pc.v, 20, M, 1,
+                             1);
+            }
         };
 
         // ---- pre-encode / subsampling ----
@@ -708,12 +847,18 @@ int main(int argc, char** argv) {
 
         // ---- 24 encoder blocks ----
         const float kq_scale = float(std::pow(double(HD), -0.5));
+        DebugBlock* prevDbg = nullptr;
         for (int il = 0; il < NL; ++il) {
             const std::string b = "enc.blocks." + std::to_string(il) + ".";
             DebugBlock* d = (!refDir.empty() && dbg.count(il)) ? &dbg[il] : nullptr;
-            // FF1
-            if (f32gemm) rmsnorm(x, b + "norm_ff1.weight", h, T, D);
-            else rmsnorm_q8(x, b + "norm_ff1.weight", h, T, D);
+            // FF1: block 0 norms the encoder input; later blocks fuse the previous FF2 residual into it
+            if (il == 0) {
+                if (f32gemm) rmsnorm(x, b + "norm_ff1.weight", h, T, D);
+                else rmsnorm_q8(x, b + "norm_ff1.weight", h, T, D);
+            } else {
+                residual_norm_q8(tmp, 0.5f, b + "norm_ff1.weight", h, T, D);
+                if (prevDbg) do_copy(x, prevDbg->out, szD);
+            }
             if (d) do_copy(h, d->f1norm, szD);
             // gate/up are independent (same qA input, different outputs) -> overlap, one barrier at the end
             linear_q8_pre(h, b + "ff1.gate_proj.weight", b + "ff1.gate_proj.bias", gate, T, FF, D, false);
@@ -723,10 +868,8 @@ int main(int argc, char** argv) {
             if (d) do_copy(sw, d->f1sw, szFF);
             linear_q8_pre(sw, b + "ff1.down_proj.weight", b + "ff1.down_proj.bias", tmp, T, D, FF);
             if (d) do_copy(tmp, d->f1out, szD);
-            residual(x, tmp, uint32_t(T) * D, 0.5f);
-            // attention
-            if (f32gemm) rmsnorm(x, b + "norm_attn.weight", h, T, D);
-            else rmsnorm_q8(x, b + "norm_attn.weight", h, T, D);
+            // attention (residual from FF1 fused into norm_attn)
+            residual_norm_q8(tmp, 0.5f, b + "norm_attn.weight", h, T, D);
             if (d) do_copy(h, d->anorm, szD);
             // q/k/v also read the same qA and write disjoint buffers -> one group, one barrier
             linear_q8_pre(h, b + "attn.linear_q.weight", "", qin, T, D, D, false);
@@ -750,14 +893,13 @@ int main(int argc, char** argv) {
                 p.v[2] = NH;
                 p.v[3] = HD;
                 p.v[4] = fbits(kq_scale);
-                ctx.dispatch("attn", {Bind{&qo, 0, 0}, Bind{&ko, 0, 0}, Bind{&vo, 0, 0}, Bind{&attnO, 0, 0}}, p.v, 20, NH, divup(T, 16), 1);
+                ctx.dispatch("attn", {Bind{&qo, 0, 0}, Bind{&ko, 0, 0}, Bind{&vo, 0, 0}, Bind{&attnO, 0, 0}}, p.v,
+                             20, NH, divup(T, 16), 1);
             }
             linear_q8(attnO, b + "attn.linear_out.weight", b + "attn.linear_out.bias", tmp, T, D, D);
             if (d) do_copy(tmp, d->aout, szD);
-            residual(x, tmp, uint32_t(T) * D, 1.0f);
-            // conv module
-            if (f32gemm) rmsnorm(x, b + "norm_conv.weight", h, T, D);
-            else rmsnorm_q8(x, b + "norm_conv.weight", h, T, D);
+            // conv module (residual from attn fused into norm_conv)
+            residual_norm_q8(tmp, 1.0f, b + "norm_conv.weight", h, T, D);
             if (d) do_copy(h, d->cnorm, szD);
             linear_q8_pre(h, b + "conv.pointwise1.weight", b + "conv.pointwise1.bias", c1, T, 2 * D, D);
             {
@@ -778,10 +920,8 @@ int main(int argc, char** argv) {
             }
             linear_q8(c3, b + "conv.pointwise2.weight", b + "conv.pointwise2.bias", tmp, T, D, D);
             if (d) do_copy(tmp, d->cout, szD);
-            residual(x, tmp, uint32_t(T) * D, 1.0f);
-            // FF2
-            if (f32gemm) rmsnorm(x, b + "norm_ff2.weight", h, T, D);
-            else rmsnorm_q8(x, b + "norm_ff2.weight", h, T, D);
+            // FF2 (residual from conv fused into norm_ff2)
+            residual_norm_q8(tmp, 1.0f, b + "norm_ff2.weight", h, T, D);
             if (d) do_copy(h, d->f2norm, szD);
             linear_q8_pre(h, b + "ff2.gate_proj.weight", b + "ff2.gate_proj.bias", gate, T, FF, D, false);
             linear_q8_pre(h, b + "ff2.up_proj.weight", b + "ff2.up_proj.bias", up, T, FF, D);
@@ -790,27 +930,28 @@ int main(int argc, char** argv) {
             if (d) do_copy(sw, d->f2sw, szFF);
             linear_q8_pre(sw, b + "ff2.down_proj.weight", b + "ff2.down_proj.bias", tmp, T, D, FF);
             if (d) do_copy(tmp, d->f2out, szD);
-            residual(x, tmp, uint32_t(T) * D, 0.5f);
-            if (d) do_copy(x, d->out, szD);
+            prevDbg = d;  // residual + next norm_ff1 (or final norm) fuses at the top of the next step
         }
-        // final norm + encoder->decoder projection
+        // final residual + norm + encoder->decoder projection
         if (f32gemm) {
+            residual(x, tmp, uint32_t(T) * D, 0.5f);
+            if (prevDbg) do_copy(x, prevDbg->out, szD);
             rmsnorm(x, "enc.final_norm.weight", fin, T, D);
             do_copy(fin, dbgFinal, szD);
             linear_q8(fin, "enc_dec_proj.weight", "", encDec, T, 1024, D);
         } else {
-            rmsnorm_q8(x, "enc.final_norm.weight", fin, T, D);
+            residual_norm_q8(tmp, 0.5f, "enc.final_norm.weight", fin, T, D);
+            if (prevDbg) do_copy(x, prevDbg->out, szD);
             do_copy(fin, dbgFinal, szD);
             linear_q8_pre(fin, "enc_dec_proj.weight", "", encDec, T, 1024, D);
         }
-        do_copy(encDec, dbgEncDec, sz(size_t(T) * 1024));
         ctx.endRecord();
         add_time("encoder_graph_record", mark() - t_stage);
         double total_wall = 0.0;
         size_t out_tokens = 0;
 
         // ---- run + timing ----
-        ctx.submit();  // warmup
+        if (!serve) ctx.submit();  // warmup submit only for standalone timing
         std::vector<double> gm, hm;
         for (int i = 0; i < runs; ++i) {
             const auto t0 = std::chrono::steady_clock::now();
@@ -875,13 +1016,9 @@ int main(int argc, char** argv) {
         }
 
         // ================= M2: decoder + greedy loop + tokenizer =================
-        if (decode) {
-            Tokenizer tk;
-            tk.pieces = g_gguf.tok_tokens;
-            tk.types = g_gguf.tok_types;
-            tk.eos = g_gguf.eos_id;
-            if (tk.pieces.size() != 16384 || tk.types.size() != 16384)
-                throw std::runtime_error("tokenizer missing/short in GGUF");
+        if (decode && !cancelled) poll_cancel();
+        if (decode && !cancelled) {
+            const Tokenizer& tk = baseTk;
             auto find_str = [](const std::vector<std::string>& v, const std::string& s) {
                 for (size_t i = 0; i < v.size(); ++i)
                     if (v[i] == s) return int(i);
@@ -1017,18 +1154,66 @@ int main(int argc, char** argv) {
                 p.v[1] = K;
                 ctx.dispatch("gemv_q8", {Bind{&A, 0, 0}, W(wname), Bind{&Y, 0, 0}}, p.v, 8, N, 1, 1);
             };
-            auto dec_norm_rope = [&](Bind in, const std::string& normName, const Buf& OutB, uint32_t H, uint32_t ropeFlag,
-                                     const Buf& pbuf) {
+            auto dec_head_norm = [&](const Buf& X, const std::string& normName, const Buf& OutB, uint32_t H,
+                                      bool sync = true) {
                 PC p;
                 p.v[0] = H;
                 p.v[1] = decHd;
-                p.v[2] = 0;
-                p.v[3] = ropeFlag;
+                p.v[2] = fbits(EF);
+                ctx.dispatch("dec_head_norm", {Bind{&X, 0, 0}, W(normName), Bind{&OutB, 0, 0}}, p.v, 12, H, 1, 1, sync);
+            };
+            // fused q/k norm+rope + KV-cache append; QKV window layout q[H*hd], k[Hkv*hd], v[Hkv*hd]
+            auto qk_kv = [&](const Buf& qkv, size_t qkvOff, const std::string& b, const Buf& kc, size_t kOff,
+                             const Buf& vc, size_t vOff, const Buf& qout, size_t qOutOff, const Buf& pbuf, size_t pOff,
+                             bool sync = true) {
+                PC p;
+                p.v[0] = decH;
+                p.v[1] = decHkv;
+                p.v[2] = decHd;
+                p.v[3] = uint32_t(npos);
                 p.v[4] = fbits(EF);
                 p.v[5] = uint32_t(npos);
-                ctx.dispatch("dec_qk_norm_rope",
-                             {in, W(normName), Bind{&decRope, 0, 0}, Bind{&OutB, 0, 0}, Bind{&pbuf, 0, 0}}, p.v, 24, H,
+                ctx.dispatch("dec_qk_norm_rope_kv",
+                             {Bind{&qkv, qkvOff, 0}, W(b + "self_attn.q_norm.weight"),
+                              W(b + "self_attn.k_norm.weight"), Bind{&decRope, 0, 0}, Bind{&pbuf, pOff, 0},
+                              Bind{&qout, qOutOff, 0}, Bind{&kc, kOff, 0}, Bind{&vc, vOff, 0}},
+                             p.v, 24, decH + decHkv, 1, 1, sync);
+            };
+            auto residual_rmsnorm = [&](const Buf& X, const Buf& R, const std::string& wname, const Buf& H, uint32_t M) {
+                PC p;
+                p.v[0] = M;
+                p.v[1] = decD;
+                p.v[2] = fbits(EF);
+                p.v[3] = fbits(1.0f);
+                ctx.dispatch("residual_rmsnorm", {Bind{&X, 0, 0}, Bind{&R, 0, 0}, W(wname), Bind{&H, 0, 0}}, p.v, 16, M,
                              1, 1);
+            };
+            auto cross_attn = [&](const Buf& qsrc, size_t qOff, int l, const Buf& out, size_t outOff) {
+                PC p;
+                p.v[0] = decH;
+                p.v[1] = T;
+                p.v[2] = T_valid;
+                p.v[3] = uint32_t(nchunks);
+                p.v[4] = fbits(kq_dec_scale);
+                if (nchunks == 1) {
+                    ctx.dispatch("dec_cross_partial",
+                                 {Bind{&qsrc, qOff, 0}, Bind{&crossK, size_t(l) * crossLayer * 4, 0},
+                                  Bind{&crossV, size_t(l) * crossLayer * 4, 0}, Bind{&out, outOff, 0},
+                                  Bind{&crossStats, 0, 0}},
+                                 p.v, 20, decH, 1, 1);
+                } else {
+                    ctx.dispatch("dec_cross_partial",
+                                 {Bind{&qsrc, qOff, 0}, Bind{&crossK, size_t(l) * crossLayer * 4, 0},
+                                  Bind{&crossV, size_t(l) * crossLayer * 4, 0}, Bind{&crossPartO, 0, 0},
+                                  Bind{&crossStats, 0, 0}},
+                                 p.v, 20, decH, uint32_t(nchunks), 1);
+                    PC q;
+                    q.v[0] = decH;
+                    q.v[1] = uint32_t(nchunks);
+                    ctx.dispatch("dec_cross_reduce",
+                                 {Bind{&crossPartO, 0, 0}, Bind{&crossStats, 0, 0}, Bind{&out, outOff, 0}}, q.v, 8, decH,
+                                 1, 1);
+                }
             };
             // one full decoder step: shows token from tokbuf, reads position from pbuf, writes argmax to argbuf
             auto record_step = [&](const Buf& pbuf, const Buf& tokbuf, const Buf& argbuf) {
@@ -1040,24 +1225,12 @@ int main(int argc, char** argv) {
                 }
                 for (int l = 0; l < 4; ++l) {
                     const std::string b = "dec.blocks." + std::to_string(l) + ".";
-                    // self-attention (packed q||k||v gemv)
-                    rmsnorm(decX, b + "norm_self.weight", decHbuf, 1, decD);
+                    const std::string bn = "dec.blocks." + std::to_string(l + 1) + ".";
+                    if (l == 0) rmsnorm(decX, b + "norm_self.weight", decHbuf, 1, decD);
                     gemv(decHbuf, "decpack." + std::to_string(l) + ".self_qkv", decQKV, decD + 2 * decHkv * decHd,
                          decD);
-                    dec_norm_rope(Bind{&decQKV, 0, 0}, b + "self_attn.q_norm.weight", qproc, decH, 1, pbuf);
-                    dec_norm_rope(Bind{&decQKV, decD * 4, 0}, b + "self_attn.k_norm.weight", kproc, decHkv, 1, pbuf);
-                    {
-                        PC p;
-                        p.v[0] = decHkv;
-                        p.v[1] = decHd;
-                        p.v[2] = 0;
-                        p.v[3] = uint32_t(npos);
-                        ctx.dispatch("dec_kv_write",
-                                     {Bind{&kproc, 0, 0}, Bind{&decQKV, (decD + decHkv * decHd) * 4, 0},
-                                      Bind{&selfK, l * selfLayer * 4, 0}, Bind{&selfV, l * selfLayer * 4, 0},
-                                      Bind{&pbuf, 0, 0}},
-                                     p.v, 16, divup(decHkv * decHd, 256), 1, 1);
-                    }
+                    qk_kv(decQKV, 0, b, selfK, size_t(l) * selfLayer * 4, selfV, size_t(l) * selfLayer * 4, qproc, 0,
+                          pbuf, 0);
                     {
                         PC p;
                         p.v[0] = decH;
@@ -1066,41 +1239,18 @@ int main(int argc, char** argv) {
                         p.v[3] = uint32_t(npos);
                         p.v[4] = fbits(kq_dec_scale);
                         ctx.dispatch("dec_self_attn",
-                                     {Bind{&qproc, 0, 0}, Bind{&selfK, l * selfLayer * 4, 0},
-                                      Bind{&selfV, l * selfLayer * 4, 0}, Bind{&selfO, 0, 0}, Bind{&pbuf, 0, 0}},
+                                     {Bind{&qproc, 0, 0}, Bind{&selfK, size_t(l) * selfLayer * 4, 0},
+                                      Bind{&selfV, size_t(l) * selfLayer * 4, 0}, Bind{&selfO, 0, 0},
+                                      Bind{&pbuf, 0, 0}},
                                      p.v, 20, decH, 1, 1);
                     }
                     gemv(selfO, b + "self_attn.out.weight", decTmp, decD, decD);
-                    residual(decX, decTmp, decD, 1.0f);
-                    // cross-attention
-                    rmsnorm(decX, b + "norm_cross.weight", decHbuf, 1, decD);
+                    residual_rmsnorm(decX, decTmp, b + "norm_cross.weight", decHbuf, 1);
                     gemv(decHbuf, b + "cross_attn.q.weight", qin, decD, decD);
-                    dec_norm_rope(Bind{&qin, 0, 0}, b + "cross_attn.q_norm.weight", qproc, decH, 0, pbuf);
-                    {
-                        PC p;
-                        p.v[0] = decH;
-                        p.v[1] = T;
-                        p.v[2] = T_valid;
-                        p.v[3] = uint32_t(nchunks);
-                        p.v[4] = fbits(kq_dec_scale);
-                        ctx.dispatch("dec_cross_partial",
-                                     {Bind{&qproc, 0, 0}, Bind{&crossK, l * crossLayer * 4, 0},
-                                      Bind{&crossV, l * crossLayer * 4, 0}, Bind{&crossPartO, 0, 0},
-                                      Bind{&crossStats, 0, 0}},
-                                     p.v, 20, decH, nchunks, 1);
-                    }
-                    {
-                        PC p;
-                        p.v[0] = decH;
-                        p.v[1] = uint32_t(nchunks);
-                        ctx.dispatch("dec_cross_reduce",
-                                     {Bind{&crossPartO, 0, 0}, Bind{&crossStats, 0, 0}, Bind{&selfO, 0, 0}}, p.v, 8, decH,
-                                     1, 1);
-                    }
+                    dec_head_norm(qin, b + "cross_attn.q_norm.weight", qproc, decH);
+                    cross_attn(qproc, 0, l, selfO, 0);
                     gemv(selfO, b + "cross_attn.out.weight", decTmp, decD, decD);
-                    residual(decX, decTmp, decD, 1.0f);
-                    // MLP (packed gate||up gemv)
-                    rmsnorm(decX, b + "norm_ff.weight", decHbuf, 1, decD);
+                    residual_rmsnorm(decX, decTmp, b + "norm_ff.weight", decHbuf, 1);
                     gemv(decHbuf, "decpack." + std::to_string(l) + ".ff_gu", dgu, 2 * decFF, decD);
                     {
                         PC p;
@@ -1109,9 +1259,9 @@ int main(int argc, char** argv) {
                                      divup(decFF, 256), 1, 1);
                     }
                     gemv(dsw, b + "ffn.down_proj.weight", decTmp, decD, decFF);
-                    residual(decX, decTmp, decD, 1.0f);
+                    if (l < 3) residual_rmsnorm(decX, decTmp, bn + "norm_self.weight", decHbuf, 1);
+                    else residual_rmsnorm(decX, decTmp, "dec.final_norm.weight", decHbuf, 1);
                 }
-                rmsnorm(decX, "dec.final_norm.weight", decHbuf, 1, decD);
                 gemv(decHbuf, "dec.embed.token.weight", dlogits, vocab, decD);
                 {
                     PC p;
@@ -1124,7 +1274,6 @@ int main(int argc, char** argv) {
             const int preM = int(prompt.size());
             if (preM > 8) throw std::runtime_error("prompt too long for batched prefill");
             const size_t qkvW = size_t(decD + 2 * decHkv * decHd);
-            const size_t kvW = size_t(decHkv * decHd);
             Buf pXp = ctx.makeBuf(bsz(size_t(preM) * decD));
             Buf pHp = ctx.makeBuf(bsz(size_t(preM) * decD));
             Buf pTmpp = ctx.makeBuf(bsz(size_t(preM) * decD));
@@ -1134,7 +1283,6 @@ int main(int argc, char** argv) {
             Buf pOp = ctx.makeBuf(bsz(size_t(preM) * decD));
             Buf pQp = ctx.makeBuf(bsz(size_t(preM) * decD));
             Buf pQinp = ctx.makeBuf(bsz(size_t(preM) * decD));
-            Buf pKp = ctx.makeBuf(bsz(size_t(preM) * kvW));
             void* preParamsPtr = nullptr;
             Buf preParams = ctx.makeMappedBuf(size_t(preM) * 16, &preParamsPtr);
             int32_t* preHost = reinterpret_cast<int32_t*>(preParamsPtr);
@@ -1152,21 +1300,6 @@ int main(int argc, char** argv) {
                 p.v[2] = M;
                 ctx.dispatch("gemv_q8_m", {Bind{&A, 0, 0}, W(wname), Bind{&Y, 0, 0}}, p.v, 12, N, 1, 1, sync);
             };
-            auto pre_norm_rope = [&](const Buf& srcBuf, size_t srcOff, const std::string& normName, const Buf& outBuf,
-                                     size_t outOff, uint32_t H, uint32_t ropeFlag, int r, bool sync) {
-                PC p;
-                p.v[0] = H;
-                p.v[1] = decHd;
-                p.v[2] = 0;
-                p.v[3] = ropeFlag;
-                p.v[4] = fbits(EF);
-                p.v[5] = uint32_t(npos);
-                ctx.dispatch("dec_qk_norm_rope",
-                             {Bind{&srcBuf, srcOff, 0}, W(normName), Bind{&decRope, 0, 0}, Bind{&outBuf, outOff, 0},
-                              Bind{&preParams, size_t(r) * 16, 0}},
-                             p.v, 24, H, 1, 1, sync);
-            };
-
             const double t_drec = mark();
             ctx.resetDescPool();
             // slot 4: batched M-row prefill graph (fixed prompt tokens/positions in preParams)
@@ -1184,28 +1317,13 @@ int main(int argc, char** argv) {
                 ctx.barrier();
                 for (int l = 0; l < 4; ++l) {
                     const std::string b = "dec.blocks." + std::to_string(l) + ".";
-                    rmsnorm(pXp, b + "norm_self.weight", pHp, uint32_t(preM), decD);
+                    const std::string bn = "dec.blocks." + std::to_string(l + 1) + ".";
+                    if (l == 0) rmsnorm(pXp, b + "norm_self.weight", pHp, uint32_t(preM), decD);
                     gemv_m(pHp, "decpack." + std::to_string(l) + ".self_qkv", pQKVp, decD + 2 * decHkv * decHd, decD,
                            uint32_t(preM));
                     for (int r = 0; r < preM; ++r) {
-                        pre_norm_rope(pQKVp, size_t(r) * qkvW * 4, b + "self_attn.q_norm.weight", pQp,
-                                      size_t(r) * decD * 4, decH, 1, r, false);
-                        pre_norm_rope(pQKVp, (size_t(r) * qkvW + decD) * 4, b + "self_attn.k_norm.weight", pKp,
-                                      size_t(r) * kvW * 4, decHkv, 1, r, false);
-                    }
-                    ctx.barrier();
-                    for (int r = 0; r < preM; ++r) {
-                        PC p;
-                        p.v[0] = decHkv;
-                        p.v[1] = decHd;
-                        p.v[2] = 0;
-                        p.v[3] = uint32_t(npos);
-                        ctx.dispatch("dec_kv_write",
-                                     {Bind{&pKp, size_t(r) * kvW * 4, 0},
-                                      Bind{&pQKVp, (size_t(r) * qkvW + decD + decHkv * decHd) * 4, 0},
-                                      Bind{&selfK, l * selfLayer * 4, 0}, Bind{&selfV, l * selfLayer * 4, 0},
-                                      Bind{&preParams, size_t(r) * 16, 0}},
-                                     p.v, 16, divup(decHkv * decHd, 256), 1, 1, false);
+                        qk_kv(pQKVp, size_t(r) * qkvW * 4, b, selfK, size_t(l) * selfLayer * 4, selfV,
+                              size_t(l) * selfLayer * 4, pQp, size_t(r) * decD * 4, preParams, size_t(r) * 16, false);
                     }
                     ctx.barrier();
                     for (int r = 0; r < preM; ++r) {
@@ -1216,49 +1334,31 @@ int main(int argc, char** argv) {
                         p.v[3] = uint32_t(npos);
                         p.v[4] = fbits(kq_dec_scale);
                         ctx.dispatch("dec_self_attn",
-                                     {Bind{&pQp, size_t(r) * decD * 4, 0}, Bind{&selfK, l * selfLayer * 4, 0},
-                                      Bind{&selfV, l * selfLayer * 4, 0}, Bind{&pOp, size_t(r) * decD * 4, 0},
+                                     {Bind{&pQp, size_t(r) * decD * 4, 0}, Bind{&selfK, size_t(l) * selfLayer * 4, 0},
+                                      Bind{&selfV, size_t(l) * selfLayer * 4, 0}, Bind{&pOp, size_t(r) * decD * 4, 0},
                                       Bind{&preParams, size_t(r) * 16, 0}},
                                      p.v, 20, decH, 1, 1, false);
                     }
                     ctx.barrier();
                     gemv_m(pOp, b + "self_attn.out.weight", pTmpp, decD, decD, uint32_t(preM));
-                    residual(pXp, pTmpp, uint32_t(preM) * decD, 1.0f);
-                    rmsnorm(pXp, b + "norm_cross.weight", pHp, uint32_t(preM), decD);
+                    residual_rmsnorm(pXp, pTmpp, b + "norm_cross.weight", pHp, uint32_t(preM));
                     gemv_m(pHp, b + "cross_attn.q.weight", pQinp, decD, decD, uint32_t(preM));
                     for (int r = 0; r < preM; ++r) {
-                        pre_norm_rope(pQinp, size_t(r) * decD * 4, b + "cross_attn.q_norm.weight", pQp,
-                                      size_t(r) * decD * 4, decH, 0, r, false);
+                        PC p;
+                        p.v[0] = decH;
+                        p.v[1] = decHd;
+                        p.v[2] = fbits(EF);
+                        ctx.dispatch("dec_head_norm",
+                                     {Bind{&pQinp, size_t(r) * decD * 4, 0}, W(b + "cross_attn.q_norm.weight"),
+                                      Bind{&pQp, size_t(r) * decD * 4, 0}},
+                                     p.v, 12, decH, 1, 1, false);
                     }
                     ctx.barrier();
                     for (int r = 0; r < preM; ++r) {
-                        {
-                            PC p;
-                            p.v[0] = decH;
-                            p.v[1] = T;
-                            p.v[2] = T_valid;
-                            p.v[3] = uint32_t(nchunks);
-                            p.v[4] = fbits(kq_dec_scale);
-                            ctx.dispatch("dec_cross_partial",
-                                         {Bind{&pQp, size_t(r) * decD * 4, 0},
-                                          Bind{&crossK, l * crossLayer * 4, 0},
-                                          Bind{&crossV, l * crossLayer * 4, 0}, Bind{&crossPartO, 0, 0},
-                                          Bind{&crossStats, 0, 0}},
-                                         p.v, 20, decH, nchunks, 1);
-                        }
-                        {
-                            PC p;
-                            p.v[0] = decH;
-                            p.v[1] = uint32_t(nchunks);
-                            ctx.dispatch("dec_cross_reduce",
-                                         {Bind{&crossPartO, 0, 0}, Bind{&crossStats, 0, 0},
-                                          Bind{&pOp, size_t(r) * decD * 4, 0}},
-                                         p.v, 8, decH, 1, 1);
-                        }
+                        cross_attn(pQp, size_t(r) * decD * 4, l, pOp, size_t(r) * decD * 4);
                     }
                     gemv_m(pOp, b + "cross_attn.out.weight", pTmpp, decD, decD, uint32_t(preM));
-                    residual(pXp, pTmpp, uint32_t(preM) * decD, 1.0f);
-                    rmsnorm(pXp, b + "norm_ff.weight", pHp, uint32_t(preM), decD);
+                    residual_rmsnorm(pXp, pTmpp, b + "norm_ff.weight", pHp, uint32_t(preM));
                     gemv_m(pHp, "decpack." + std::to_string(l) + ".ff_gu", pDgup, 2 * decFF, decD, uint32_t(preM));
                     {
                         PC p;
@@ -1268,9 +1368,9 @@ int main(int argc, char** argv) {
                                      divup(uint32_t(preM) * decFF, 256), 1, 1);
                     }
                     gemv_m(pSwp, b + "ffn.down_proj.weight", pTmpp, decD, decFF, uint32_t(preM));
-                    residual(pXp, pTmpp, uint32_t(preM) * decD, 1.0f);
+                    if (l < 3) residual_rmsnorm(pXp, pTmpp, bn + "norm_self.weight", pHp, uint32_t(preM));
+                    else residual_rmsnorm(pXp, pTmpp, "dec.final_norm.weight", pHp, uint32_t(preM));
                 }
-                rmsnorm(pXp, "dec.final_norm.weight", pHp, uint32_t(preM), decD);
                 {
                     PC p;
                     p.v[0] = vocab;
@@ -1319,10 +1419,11 @@ int main(int argc, char** argv) {
                 if (singleStep) {
                     ctx.useCmd(2);
                     for (int32_t t : prompt) {
+                        if (poll_cancel()) break;
                         next = single_step(t, pos);
                         ++pos;
                     }
-                } else {
+                } else if (!poll_cancel()) {
                     ctx.useCmd(4);
                     ctx.submit();
                     next = argmaxHost[0];
@@ -1331,9 +1432,10 @@ int main(int argc, char** argv) {
                 const double td1 = mark();
                 std::vector<int32_t> gen;
                 if (singleStep) {
-                    while (next != tk.eos && int(prompt.size() + gen.size()) < cap) {
+                    while (!cancelled && next != tk.eos && int(prompt.size() + gen.size()) < cap) {
                         gen.push_back(next);
                         if (int(prompt.size() + gen.size()) >= cap) break;
+                        if (poll_cancel()) break;
                         next = single_step(next, pos);
                         ++pos;
                     }
@@ -1341,9 +1443,10 @@ int main(int argc, char** argv) {
                     // two steps per submit: step0 consumes `pending` at pos, step1 consumes its argmax at pos+1
                     ctx.useCmd(3);
                     int32_t pending = next;
-                    while (pending != tk.eos && int(prompt.size() + gen.size()) < cap) {
+                    while (!cancelled && pending != tk.eos && int(prompt.size() + gen.size()) < cap) {
                         gen.push_back(pending);
                         if (int(prompt.size() + gen.size()) >= cap) break;
+                        if (poll_cancel()) break;
                         paramsHost[0] = pending;
                         paramsHost[1] = pos;
                         paramsHost1[1] = pos + 1;
@@ -1363,6 +1466,7 @@ int main(int argc, char** argv) {
                 if (rep == 0) {
                     gen_ref = gen;
                     text_ref = text;
+                    out_text = text;
                 } else if (gen != gen_ref) {
                     throw std::runtime_error("decode repeat produced different tokens");
                 }
@@ -1462,6 +1566,34 @@ int main(int argc, char** argv) {
                 std::printf("timing_json: %s\n", timingJson.c_str());
             }
         }
+        if (serve) {
+            if (cancelled) {
+                std::fprintf(proto, "{\"ok\":false,\"aborted\":true}\n");
+                std::fflush(proto);
+                ctx.resetDescPool();
+                ctx.freeBufsFrom(reqAllocBase);
+                continue;
+            }
+            auto stage_last = [&](const std::string& k) {
+                    auto it = tstages.find(k);
+                    return (it != tstages.end() && !it->second.empty()) ? it->second.back() : 0.0;
+                };
+                const double mel_ms = stage_last("mel");
+                const double enc_ms = stage_last("encode_gpu") + stage_last("crosskv_gpu");
+                const double dec_ms = stage_last("decode_total_host");
+                const double wall_ms = mark() - t_req0;
+                std::fprintf(proto,
+                             "{\"ok\":true,\"text\":\"%s\",\"tokens\":%zu,\"mel_ms\":%.3f,\"encode_ms\":%.3f,"
+                             "\"decode_ms\":%.3f,\"wall_ms\":%.3f}\n",
+                             json_escape(out_text).c_str(), out_tokens, mel_ms, enc_ms, dec_ms, wall_ms);
+                std::fflush(proto);
+                ctx.resetDescPool();
+                ctx.freeBufsFrom(reqAllocBase);
+                continue;
+            }
+            return 0;
+        }
+        if (proto) std::fclose(proto);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FATAL: %s\n", e.what());

@@ -111,9 +111,7 @@ def run_custom(wav: Path, style: str) -> str:
         check=False,
     )
     if r.returncode != 0:
-        raise RuntimeError(
-            f"engine rc={r.returncode}: {r.stderr.decode('utf-8', 'replace')[-200:]}"
-        )
+        raise RuntimeError(f"engine rc={r.returncode}: {r.stderr.decode('utf-8', 'replace')[-200:]}")
     out = r.stdout.decode("utf-8", "replace")
     lines = [ln for ln in out.splitlines() if ln.startswith("text: ")]
     if not lines:
@@ -123,11 +121,7 @@ def run_custom(wav: Path, style: str) -> str:
 
 def eval_dataset(name: str, args) -> None:
     ds = HELD / name
-    manifest = [
-        json.loads(line)
-        for line in (ds / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
-        if line
-    ]
+    manifest = [json.loads(line) for line in (ds / "manifest.jsonl").read_text(encoding="utf-8").splitlines() if line]
     if args.limit:
         manifest = manifest[: args.limit]
     OUT.mkdir(parents=True, exist_ok=True)
@@ -139,11 +133,7 @@ def eval_dataset(name: str, args) -> None:
     for backend in ("stock", "custom"):
         if args.backend not in ("both", backend):
             continue
-        cache_path = OUT / (
-            f"{name}_{backend}.jsonl"
-            if backend == "stock"
-            else f"{name}_custom_{run_id}.jsonl"
-        )
+        cache_path = OUT / (f"{name}_{backend}.jsonl" if backend == "stock" else f"{name}_custom_{run_id}.jsonl")
         cached: dict[str, dict] = {}
         if cache_path.exists():
             for line in cache_path.read_text(encoding="utf-8").splitlines():
@@ -166,11 +156,7 @@ def eval_dataset(name: str, args) -> None:
             wav = ds / item["file"]
             ts = time.perf_counter()
             try:
-                text = (
-                    run_stock(wav, args.style, tmpdir)
-                    if backend == "stock"
-                    else run_custom(wav, args.style)
-                )
+                text = run_stock(wav, args.style, tmpdir) if backend == "stock" else run_custom(wav, args.style)
                 return {
                     "id": item["id"],
                     "text": text,
@@ -207,11 +193,7 @@ def eval_dataset(name: str, args) -> None:
 
 
 def load_cache(name: str, backend: str, run_id: str) -> dict[str, dict]:
-    path = OUT / (
-        f"{name}_{backend}.jsonl"
-        if backend == "stock"
-        else f"{name}_custom_{run_id}.jsonl"
-    )
+    path = OUT / (f"{name}_{backend}.jsonl" if backend == "stock" else f"{name}_custom_{run_id}.jsonl")
     out: dict[str, dict] = {}
     if path.exists():
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -223,21 +205,14 @@ def load_cache(name: str, backend: str, run_id: str) -> dict[str, dict]:
 
 def score_dataset(name: str) -> None:
     ds = HELD / name
-    manifest = [
-        json.loads(line)
-        for line in (ds / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
-        if line
-    ]
+    manifest = [json.loads(line) for line in (ds / "manifest.jsonl").read_text(encoding="utf-8").splitlines() if line]
     run_id = custom_run_id()
     stock = load_cache(name, "stock", run_id)
     custom = load_cache(name, "custom", run_id)
     ids = [
         m["id"]
         for m in manifest
-        if m["id"] in stock
-        and m["id"] in custom
-        and stock[m["id"]]["ok"]
-        and custom[m["id"]]["ok"]
+        if m["id"] in stock and m["id"] in custom and stock[m["id"]]["ok"] and custom[m["id"]]["ok"]
     ]
     if not ids:
         print(f"[{name}] no complete cached results")
@@ -265,9 +240,7 @@ def score_dataset(name: str) -> None:
     print(f"\n=== {name} ({len(ids)} clips, custom run_id={run_id}) ===")
     print(counts("stock  vs ref", w_st))
     print(counts("custom vs ref", w_cu))
-    print(
-        f"custom vs stock: WER={w_diff.wer:.4f}  exact_raw={exact_raw}/{len(ids)} exact_norm={exact_norm}/{len(ids)}"
-    )
+    print(f"custom vs stock: WER={w_diff.wer:.4f}  exact_raw={exact_raw}/{len(ids)} exact_norm={exact_norm}/{len(ids)}")
     for i in diffs[:6]:
         print(f"  diff {ids[i]}:")
         print(f"    ref   : {refs[i]}")

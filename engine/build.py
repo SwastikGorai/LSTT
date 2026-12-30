@@ -59,7 +59,8 @@ def main() -> None:
     run(
         [
             args.cxx,
-            "-O2",
+            "-O3",
+            "-ffp-contract=off",
             "-std=c++20",
             "-static-libgcc",
             "-static-libstdc++",

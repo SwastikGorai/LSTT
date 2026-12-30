@@ -31,15 +31,15 @@ void main() {
     for (uint g = tid; g < ngroups; g += 128u) {
         const uint b = g >> 3;
         const uint sub = g & 7u;
-        const block_q8_0_p16 blk = w[row * nblocks + b];
-        const uint lo = uint(int(blk.qs[sub * 2u])) & 0xFFFFu;
-        const uint hi = uint(int(blk.qs[sub * 2u + 1u])) & 0xFFFFu;
+        const uint bid = row * nblocks + b;
+        const uint lo = uint(int(w[bid].qs[sub * 2u])) & 0xFFFFu;
+        const uint hi = uint(int(w[bid].qs[sub * 2u + 1u])) & 0xFFFFu;
         const vec4 xf = x[g];
         float d4 = float(s8(lo & 0xFFu)) * xf.x;
         d4 += float(s8(lo >> 8)) * xf.y;
         d4 += float(s8(hi & 0xFFu)) * xf.z;
         d4 += float(s8(hi >> 8)) * xf.w;
-        acc += d4 * float(blk.d);
+        acc += d4 * float(w[bid].d);
     }
     const float s = subgroupAdd(acc);
     if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = s;

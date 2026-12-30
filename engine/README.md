@@ -59,6 +59,11 @@ engine\build\lstt_engine.exe --model models\cohere-nano\cohere-transcribe-2.0-na
   `enc.pre_encode.out`, `enc.block.{0,8,18,23}.*`, `enc.final`, `enc_dec_proj.out`).
 - `--profile`: per-dispatch GPU timestamp breakdown; `--tol X`, `--device <substr>`, `--shaders`,
   `--runs N`.
+- `--serve`: persistent process for the tray app: prints `{"ready":true,...}` on stdout (logs go to
+  stderr), reads `<style>\t<wav path>` lines (s16 or float32 16 kHz mono WAV), replies with
+  `{"ok":true,"text":...,"mel_ms":...,"encode_ms":...,"decode_ms":...,"wall_ms":...}`; `cancel` aborts
+  the in-flight decode, `quit` exits. Model, weights, pipelines and pooled buffers persist between
+  requests.
 
 ## Status
 
@@ -87,3 +92,12 @@ engine\build\lstt_engine.exe --model models\cohere-nano\cohere-transcribe-2.0-na
   Recording_2 **37.0 ms** (stock 126.4), Recording_3 68.5, Recording_4 127.2, Recording **228.4 ms**
   (+mel 12.9 ms -> 241.3 ms); 12/12 transcripts + token IDs identical to `--single-step`, held-out
   WER unchanged.
+- Round 4 + tray-app integration: shared-V/shuffle-softmax encoder attention, subgroup decoder
+  attention/reduce (single-chunk cross attn skips reduce), fused QK-norm+RoPE+KV-cache write,
+  fused residual+RMSNorm (encoder also quantizes to Q8), 32x64 short-clip GEMM tile,
+  `-O3 -ffp-contract=off`. Encode+crossKV+decode (warm): Recording_2 **34.2 ms**, Recording_3 67.1,
+  Recording_4 124.5, Recording **225.6 ms**; mel 2.6/9.3 ms. `--serve` keeps model+weights+pipelines
+  loaded across requests, recycles buffers between utterances, supports cancel and float32 WAV;
+  tray app uses it via `src/lstt/engine.py` with lazy stock transcribe.cpp fallback for >35 s clips
+  or unsupported models. 12/12 transcripts + single-step token IDs identical, 48/48 encoder parity,
+  held-out WER unchanged (re-run on final build after the round-4 changes).

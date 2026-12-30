@@ -53,9 +53,7 @@ def run_once(exe: Path, shaders: Path, wav: Path, args, json_path: Path) -> dict
         "--timing-json",
         str(json_path),
     ]
-    r = subprocess.run(
-        cmd, capture_output=True, text=True, timeout=args.timeout, check=False
-    )
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout, check=False)
     if r.returncode != 0:
         raise RuntimeError(f"{exe.name} failed rc={r.returncode}: {r.stderr[-300:]}")
     rec = json.loads(json_path.read_text(encoding="utf-8"))
@@ -101,20 +99,13 @@ def main() -> None:
             for key in ("a", "b"):
                 st = {}
                 for stage in STAGES:
-                    vals = [
-                        r["stages_ms"][stage]["p50"]
-                        for r in per[key]
-                        if stage in r["stages_ms"]
-                    ]
+                    vals = [r["stages_ms"][stage]["p50"] for r in per[key] if stage in r["stages_ms"]]
                     st[stage] = statistics.median(vals) if vals else None
                 summary[key] = {
                     "fingerprint": per[key][0]["fingerprint"],
                     "tokens": per[key][0]["tokens"],
                     "stages_p50_ms": st,
-                    "stages": {
-                        s: [r["stages_ms"][s] for r in per[key] if s in r["stages_ms"]]
-                        for s in STAGES
-                    },
+                    "stages": {s: [r["stages_ms"][s] for r in per[key] if s in r["stages_ms"]] for s in STAGES},
                 }
                 if any(r["text"] != per[key][0]["text"] for r in per[key]):
                     summary[key]["text_mismatch"] = True

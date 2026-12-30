@@ -1,8 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
 # PyInstaller spec for the LSTT tray app. Build via packaging/build_windows.ps1:
-# it generates build/lstt.ico, runs PyInstaller, then stages the native runtime next to
-# dist/LSTT/LSTT.exe (where lstt.config.ROOT points when frozen). The GGUF model is not
-# bundled; it lives in %LOCALAPPDATA%\lstt\models or wherever config model_path points.
+# it generates build/lstt.ico, runs PyInstaller, then stages the native runtime + custom
+# engine (engine\lstt_engine.exe + engine\shaders\*.spv) next to dist/LSTT/LSTT.exe (where
+# lstt.config.ROOT points when frozen). The GGUF model is not bundled; it lives in
+# %LOCALAPPDATA%\lstt\models or wherever config model_path points.
 from pathlib import Path
 
 ROOT = Path(SPECPATH).resolve().parent

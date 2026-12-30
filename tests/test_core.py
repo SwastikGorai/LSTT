@@ -634,5 +634,137 @@ class PreviewCancelTests(unittest.TestCase):
             self.assertEqual(len(app.engine.calls), 2)
 
 
+class CustomEngineTests(unittest.TestCase):
+    def test_pcm_wav_bytes_header_and_payload(self):
+        import lstt.engine as engine_mod
+
+        pcm = np.array([0.0, 0.5, -0.25], dtype=np.float32)
+        wav = engine_mod.pcm_to_wav_bytes(pcm)
+        self.assertEqual(wav[:4], b"RIFF")
+        self.assertEqual(wav[8:16], b"WAVEfmt ")
+        self.assertEqual(int.from_bytes(wav[20:22], "little"), 3)  # IEEE float
+        self.assertEqual(int.from_bytes(wav[22:24], "little"), 1)
+        self.assertEqual(int.from_bytes(wav[24:28], "little"), 16000)
+        self.assertEqual(int.from_bytes(wav[34:36], "little"), 32)
+        self.assertEqual(wav[36:40], b"data")
+        self.assertEqual(np.frombuffer(wav[44:], dtype="<f4").tolist(), pcm.tolist())
+
+    def test_custom_transcriber_starts_and_parses_response(self):
+        import lstt.engine as engine_mod
+
+        class FakeStdout:
+            def __init__(self, lines):
+                self.lines = list(lines)
+
+            def readline(self):
+                return self.lines.pop(0)
+
+            def close(self):
+                pass
+
+        class FakeStdin:
+            def __init__(self):
+                self.writes = []
+
+            def write(self, s):
+                self.writes.append(s)
+
+            def flush(self):
+                pass
+
+            def close(self):
+                pass
+
+        class FakeProc:
+            def __init__(self, lines):
+                self.stdout = FakeStdout(lines)
+                self.stdin = FakeStdin()
+                self.killed = False
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                self.killed = True
+
+        response = json.dumps(
+            {"ok": True, "text": "hello", "tokens": 1, "mel_ms": 1.5, "encode_ms": 2.5, "decode_ms": 3.5, "wall_ms": 9}
+        )
+        proc = FakeProc([json.dumps({"ready": True, "device": "Fake GPU"}), response])
+        with tempfile.TemporaryDirectory() as td:
+            model = Path(td) / "m.gguf"
+            model.write_bytes(b"x")
+            with (
+                mock.patch.object(
+                    engine_mod, "custom_engine_paths", return_value=(Path("engine.exe"), Path("shaders"))
+                ),
+                mock.patch.object(engine_mod.subprocess, "Popen", return_value=proc),
+            ):
+                eng = engine_mod.CustomTranscriber(model)
+                text, timings = eng.transcribe(np.zeros(1600, dtype=np.float32), "clean")
+                eng.close()
+        self.assertEqual(text, "hello")
+        self.assertEqual((timings.mel_ms, timings.encode_ms, timings.decode_ms), (1.5, 2.5, 3.5))
+        self.assertEqual(proc.stdin.writes[0].split("\t")[0], "clean")
+        self.assertEqual(proc.stdin.writes[-1], "quit\n")
+
+    def test_hybrid_routes_long_clips_to_stock_and_falls_back(self):
+        import lstt.engine as engine_mod
+
+        calls = []
+
+        class FakeCustom:
+            def __init__(self, path):
+                self.device = "custom"
+                calls.append(("custom-init", path))
+
+            def transcribe(self, pcm, style="verbatim"):
+                calls.append(("custom", len(pcm)))
+                return "custom text", SimpleNamespace(mel_ms=1.0, encode_ms=2.0, decode_ms=3.0)
+
+            def cancel(self):
+                pass
+
+            def close(self):
+                calls.append(("custom-close",))
+
+        class FakeStock:
+            def __init__(self, path):
+                self.device = "stock"
+                self.Aborted = RuntimeError
+
+            def transcribe(self, pcm, style="verbatim"):
+                calls.append(("stock", len(pcm)))
+                return "stock text", SimpleNamespace(mel_ms=1.0, encode_ms=2.0, decode_ms=3.0)
+
+            def cancel(self):
+                pass
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            model = Path(td) / "m.gguf"
+            model.write_bytes(b"x")
+            with (
+                mock.patch.object(
+                    engine_mod, "custom_engine_paths", return_value=(Path("engine.exe"), Path("shaders"))
+                ),
+                mock.patch.object(engine_mod, "CustomTranscriber", FakeCustom),
+                mock.patch.object(engine_mod, "Transcriber", FakeStock),
+            ):
+                eng = engine_mod.HybridTranscriber(model)
+                short_text, _ = eng.transcribe(np.zeros(1600, dtype=np.float32))
+                long_text, _ = eng.transcribe(np.zeros(int(36 * 16000), dtype=np.float32))
+                eng.close()
+        self.assertEqual(short_text, "custom text")
+        self.assertEqual(long_text, "stock text")
+        self.assertIn(("stock", 36 * 16000), calls)
+        self.assertIn(("custom-close",), calls)
+
+
 if __name__ == "__main__":
     unittest.main()

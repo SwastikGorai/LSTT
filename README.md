@@ -8,8 +8,9 @@ Audio and text never leave the machine.
 ## Features
 
 - Global keyboard or mouse trigger, hold-to-talk or toggle; Esc cancels while recording
-- Local Q8_0 inference through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)
-  on Vulkan; English, verbatim or clean transcript
+- Local Q8_0 inference on Vulkan through a bundled custom engine (persistent session) with a
+  [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) fallback for >35 s clips or
+  unsupported models; English, verbatim or clean transcript
 - Paste with clipboard restore, or Unicode typing; rich clipboards are preserved by typing
 - Energy gate for silence, repetition-loop guard, optional experimental live preview
 - Tray app with a settings dialog; the model is external: first run downloads the official Q8_0
@@ -21,7 +22,8 @@ Audio and text never leave the machine.
 - Windows 10/11 x64 with a Vulkan-capable GPU driver
 - [uv](https://docs.astral.sh/uv/) and Python 3.14 to run from source
 - For the standalone build: the `transcribe-cpp` v0.6.0 `cpu-vulkan` runtime (the wheel's DLLs are
-  staged automatically), plus Inno Setup 6 if you want the installer
+  staged automatically), the custom engine build (`uv run python engine\build.py`; needs the Vulkan
+  SDK + MinGW-w64 g++), plus Inno Setup 6 if you want the installer
 
 ## Run
 
@@ -42,12 +44,13 @@ powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1
 
 Outputs `dist\LSTT\LSTT.exe` (portable folder) and `dist\LSTTSetup-0.1.0.exe` (installer).
 
-## Custom engine (experimental, not wired into the tray app yet)
+## Custom engine
 
 `engine/` has my own raw Vulkan 1.3 encoder-decoder for the nano Q8_0 model (no transcribe.cpp/ggml at
 inference time): mel frontend, 24-layer conformer encoder, 4-layer GQA decoder, greedy loop, tokenizer.
-It is tuned for the RX 5500M (gfx1012) - Q8xQ8 int8-dot GEMMs, one-time-recorded decoder step graph,
-tiled vec4 attention, subgroup reductions. What changed over the rounds:
+The tray app runs it as a persistent `--serve` process (model loaded once; request ≈ 45 ms for a 4.7 s
+clip, 0.3 s for 35 s) and uses stock transcribe.cpp for >35 s clips or unsupported models. What
+changed over the rounds:
 
 - m1: encoder port + mel frontend, checked against stock runtime tensor dumps
 - m2: decoder + greedy loop + tokenizer -> 12/12 transcripts byte-identical to stock
@@ -56,13 +59,19 @@ tiled vec4 attention, subgroup reductions. What changed over the rounds:
   transcripts identical
 - m3 round 2: cpu mel frames threaded (49 -> 12 ms on the 34.8 s clip, bit-identical output),
   fused rmsnorm/swiglu + Q8 quantize shaders (quant passes 194 -> 49), gemm K-tile 64 + strided
-  thread tile with no shared bank conflicts (encoder GEMMs 78 -> 61 ms) -> 4.67 s clip ~51 ms
-  (stock 126), 34.8 s clip ~235 ms (stock 576; ~248 ms with mel). 48/48 encoder tensors at tol
-  0.15, 12/12 transcripts byte-identical, 400 heldout transcripts unchanged vs before
+  thread tile with no shared bank conflicts (encoder GEMMs 78 -> 61 ms)
+- round 3: released GGUF buffer (-503 MiB host), dropped unused decoder weights (-34 MiB VRAM),
+  grouped barriers, Q8 cross-K/V, batched 6-row prefill, two-step decode graph, timing JSON and
+  driver pipeline stats (`--serve`/`--pipe-info`), 400-clip WER unchanged
+- round 4: shared-V + shuffle-softmax encoder attention (19.2 -> 16.2 ms on 34.8 s), subgroup
+  decoder attention/reduce, fused norm+RoPE+KV write, fused residual+RMSNorm(+Q8), short-clip
+  32x64 GEMM tile, `-O3 -ffp-contract=off`; encode+cross-K/V+decode warm: 4.67 s clip **34.2 ms**
+  (stock 126), 34.8 s clip **225.6 ms** (stock 576; 234.9 ms with mel). Holdout WER unchanged.
 
 ```powershell
 uv run python engine\build.py    # needs Vulkan SDK + MinGW g++
 engine\build\lstt_engine.exe --model <gguf> --wav <16k mono wav> --decode --style verbatim
+engine\build\lstt_engine.exe --model <gguf> --shaders <dir> --serve   # persistent JSON protocol
 ```
 
 `microbench/` has the gfx1012 microbenchmarks that drove the M3 choices (int8 dot vs f16/f32, GEMV

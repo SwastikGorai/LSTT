@@ -1,0 +1,26 @@
+#version 450
+// Decoder per-head RMSNorm (no RoPE) for cross-attention Q: one workgroup (128 = hd) per head.
+// x[H*hd] -> out[H*hd]; subgroup reduction.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Xin { float x[]; };
+layout(std430, binding = 1) readonly buffer Norm { float norm[]; };
+layout(std430, binding = 2) writeonly buffer Out { float out_v[]; };
+layout(push_constant, std430) uniform PC { uint H; uint hd; uint eps_bits; };
+
+shared float red[8];
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint d = gl_LocalInvocationID.x;
+    const uint base = h * hd;
+    const float xv = x[base + d];
+    float sq = subgroupAdd(xv * xv);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = sq;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) tot += red[i];
+    const float inv = inversesqrt(tot / float(hd) + uintBitsToFloat(eps_bits));
+    out_v[base + d] = xv * inv * norm[d];
+}

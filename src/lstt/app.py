@@ -930,7 +930,7 @@ class LsttApp:
     def _worker_main(self) -> None:
         model_path = resolve_model_path(self.config)
         try:
-            eng = engine_mod.Transcriber(model_path)
+            eng = engine_mod.open_transcriber(model_path)
             warm_ms = eng.warmup()
             log.info("engine ready on %s (warmup %.0f ms)", eng.device, warm_ms)
         except Exception as exc:
@@ -979,14 +979,14 @@ class LsttApp:
             if self._closing:
                 return None
         try:
-            new_eng = engine_mod.Transcriber(job.new_path)
+            new_eng = engine_mod.open_transcriber(job.new_path)
             warm_ms = new_eng.warmup()
             log.info("model reloaded from %s (warmup %.0f ms)", job.new_path, warm_ms)
         except Exception as exc:
             log.exception("loading model %s failed", job.new_path)
             self.ui_queue.put(("model_reload_failed", (str(exc), job.old_cfg)))
             try:
-                new_eng = engine_mod.Transcriber(job.old_path)
+                new_eng = engine_mod.open_transcriber(job.old_path)
                 new_eng.warmup()
                 self.ui_queue.put(("notify", "Could not load model — reverted to the previous one."))
             except Exception:

@@ -36,14 +36,14 @@ void main() {
     for (uint g = tid; g < ngroups; g += 128u) {
         const uint b = g >> 3;
         const uint sub = g & 7u;
-        const block_q8_0_p16 blk = w[row * nblocks + b];
-        const uint lo = uint(int(blk.qs[sub * 2u])) & 0xFFFFu;
-        const uint hi = uint(int(blk.qs[sub * 2u + 1u])) & 0xFFFFu;
+        const uint bid = row * nblocks + b;
+        const uint lo = uint(int(w[bid].qs[sub * 2u])) & 0xFFFFu;
+        const uint hi = uint(int(w[bid].qs[sub * 2u + 1u])) & 0xFFFFu;
         const float w0 = float(s8(lo & 0xFFu));
         const float w1 = float(s8(lo >> 8));
         const float w2 = float(s8(hi & 0xFFu));
         const float w3 = float(s8(hi >> 8));
-        const float d = float(blk.d);
+        const float d = float(w[bid].d);
         [[unroll]] for (uint r = 0; r < 8u; ++r) {
             if (r < M) {
                 const vec4 xf = x[r * k4 + g];

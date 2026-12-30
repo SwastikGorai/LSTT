@@ -40,6 +40,15 @@ if ((Test-Path $licenses) -and -not (Test-Path (Join-Path $nativeDest 'licenses'
     Copy-Item $licenses (Join-Path $nativeDest 'licenses') -Recurse
 }
 
+$engineExe = Join-Path $root 'engine\build\lstt_engine.exe'
+$engineShaders = Join-Path $root 'engine\build\shaders'
+if (-not (Test-Path $engineExe)) { throw "Missing custom engine build (run: uv run python engine\build.py)" }
+$engineDest = Join-Path $dist 'engine'
+if (Test-Path $engineDest) { Remove-Item $engineDest -Recurse -Force }
+New-Item -ItemType Directory -Force -Path (Join-Path $engineDest 'shaders') | Out-Null
+Copy-Item $engineExe (Join-Path $engineDest 'lstt_engine.exe')
+Copy-Item (Join-Path $engineShaders '*.spv') (Join-Path $engineDest 'shaders')
+
 if ($iscc) {
     & $iscc (Join-Path $root 'packaging\lstt.iss')
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
