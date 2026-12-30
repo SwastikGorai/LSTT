@@ -870,6 +870,26 @@ class TrainingStoreTests(unittest.TestCase):
             self.assertEqual(store.list_pairs(), [])
 
 
+class ScratchpadMilestoneTests(unittest.TestCase):
+    def test_milestone_offered_once_after_sixteen_saved(self):
+        from lstt.app import MILESTONE_CLIPS, should_offer_milestone
+
+        self.assertEqual(MILESTONE_CLIPS, 16)
+        self.assertFalse(should_offer_milestone(15, False))
+        self.assertTrue(should_offer_milestone(16, False))
+        self.assertFalse(should_offer_milestone(16, True))
+        self.assertFalse(should_offer_milestone(17, True))
+
+    def test_only_clips_up_to_thirty_seconds_are_trainable(self):
+        from lstt.app import is_trainable_clip_seconds
+
+        self.assertTrue(is_trainable_clip_seconds(0.25))
+        self.assertTrue(is_trainable_clip_seconds(29.9))
+        self.assertTrue(is_trainable_clip_seconds(30.0))
+        self.assertFalse(is_trainable_clip_seconds(30.01))
+        self.assertFalse(is_trainable_clip_seconds(0.24))
+
+
 class ParagraphSplitTests(unittest.TestCase):
     def test_empty_and_single_paragraph(self):
         self.assertEqual(split_paragraphs(""), [])

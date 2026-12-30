@@ -527,20 +527,31 @@ class SettingsDialog:
             pass
 
 
-MAX_PARAGRAPH_WORDS = 60
-MAX_PARAGRAPH_CHARS = 420
 MAX_RECORD_SECONDS = 30.0
 MIN_RECORD_SECONDS = 0.25
+MILESTONE_CLIPS = 16
+
+
+def should_offer_milestone(saved: int, already_prompted: bool, milestone: int = MILESTONE_CLIPS) -> bool:
+    """After a batch of saved clips, offer the finish/keep-recording choice once."""
+    return saved >= milestone and not already_prompted
+
+
+def is_trainable_clip_seconds(
+    duration_s: float, *, min_s: float = MIN_RECORD_SECONDS, max_s: float = MAX_RECORD_SECONDS
+) -> bool:
+    """Only clips in this duration range may become training pairs."""
+    return min_s <= duration_s <= max_s
 
 
 class ScratchpadDialog:
-    """Two-step calibration: user pastes 8-10 paragraphs, reads each aloud to save local training pairs."""
+    """One paragraph at a time: user types/pastes a paragraph, reads it aloud, saves, repeat."""
 
     def __init__(self, app: LsttApp):
         self.app = app
         self._closed = False
-        self._paragraphs: list[str] = []
-        self._index = 0
+        self._paragraph: str | None = None
+        self._number = 0
         self._clip = None
         self._wav: bytes | None = None
         self._recording = False
@@ -548,6 +559,7 @@ class ScratchpadDialog:
         self._tick_id: str | None = None
         self._saved = 0
         self._saved_s = 0.0
+        self._milestone_prompted = False
         self.win = tk.Toplevel(app.root)
         self.win.title("LSTT — Personalize (scratchpad)")
         self.win.resizable(False, False)
@@ -556,7 +568,9 @@ class ScratchpadDialog:
         self.outer.grid(row=0, column=0, sticky="nsew")
         self._build_step1()
         self._build_step2()
+        self._build_milestone()
         self._build_step3()
+        self._show_input()
         self.win.update_idletasks()
         w = self.win.winfo_reqwidth()
         x = max(0, (self.win.winfo_screenwidth() - w) // 2)
@@ -568,21 +582,21 @@ class ScratchpadDialog:
     def _build_step1(self) -> None:
         self.step1 = ttk.Frame(self.outer)
         self.step1.grid(row=0, column=0, sticky="nsew")
+        self.input_head_var = tk.StringVar()
+        ttk.Label(self.step1, textvariable=self.input_head_var, font=("Segoe UI", 11, "bold")).grid(
+            row=0, column=0, sticky="w"
+        )
         ttk.Label(
             self.step1,
-            text="Step 1 — paste 8–10 different paragraphs",
-            font=("Segoe UI", 11, "bold"),
-        ).grid(row=0, column=0, sticky="w")
-        ttk.Label(
-            self.step1,
-            text="Paste 8–10 different paragraphs — one paragraph per line (blank lines are ignored), using your "
-            "own words, names and technical terms. Each paragraph is recorded as-is: we never split it. "
-            "Keep each paragraph under ~60 words so it fits the 30 s recording limit.",
+            text="Type or paste ONE paragraph here, in your own words, names and technical terms. "
+            "It is recorded as-is — we never split it. If recording reaches the 30 s limit it stops and asks "
+            "you to shorten the paragraph. After each saved clip the next paragraph is asked automatically; "
+            "after 16 clips you can finish or record more paragraphs.",
             wraplength=560,
             justify="left",
             foreground="#555555",
         ).grid(row=1, column=0, sticky="w", pady=(6, 8))
-        self.paste_text = tk.Text(self.step1, width=72, height=10, wrap="word", font=("Segoe UI", 10))
+        self.paste_text = tk.Text(self.step1, width=72, height=6, wrap="word", font=("Segoe UI", 10))
         self.paste_text.grid(row=2, column=0, sticky="nsew")
         self.paste_text.focus_set()
         btns = ttk.Frame(self.step1)
@@ -622,6 +636,29 @@ class ScratchpadDialog:
         self.save_btn = ttk.Button(btns, text="Save & next →", command=self._save_and_next, state="disabled")
         self.save_btn.pack(side="right", padx=(0, 8))
 
+    def _build_milestone(self) -> None:
+        self.step_milestone = ttk.Frame(self.outer)
+        self.step_milestone.grid(row=0, column=0, sticky="nsew")
+        self.step_milestone.grid_remove()
+        self.milestone_var = tk.StringVar()
+        ttk.Label(
+            self.step_milestone,
+            textvariable=self.milestone_var,
+            font=("Segoe UI", 11, "bold"),
+        ).grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            self.step_milestone,
+            text="Clips are saved as you go. Save & continue to finish this batch, or use more voice & "
+            "paragraphs to keep recording.",
+            wraplength=560,
+            justify="left",
+            foreground="#555555",
+        ).grid(row=1, column=0, sticky="w", pady=(6, 10))
+        btns = ttk.Frame(self.step_milestone)
+        btns.grid(row=2, column=0, sticky="e")
+        ttk.Button(btns, text="Record more paragraphs", command=self._show_input).pack(side="left", padx=(0, 8))
+        ttk.Button(btns, text="Save & continue", command=self._show_summary).pack(side="left")
+
     def _build_step3(self) -> None:
         self.step3 = ttk.Frame(self.outer)
         self.step3.grid(row=0, column=0, sticky="nsew")
@@ -635,43 +672,42 @@ class ScratchpadDialog:
         )
         btns = ttk.Frame(self.step3)
         btns.grid(row=2, column=0, sticky="e")
-        ttk.Button(btns, text="Read another text", command=self._restart).pack(side="left", padx=(0, 8))
+        ttk.Button(btns, text="Record more paragraphs", command=self._show_input).pack(side="left", padx=(0, 8))
         ttk.Button(btns, text="Done", command=self.close).pack(side="left")
+
+    def _show_input(self) -> None:
+        self._stop_sound()
+        self._clip = None
+        self._recording = False
+        self._paragraph = None
+        self._number += 1
+        self.input_head_var.set(f"Paragraph {self._number} — type or paste one paragraph")
+        self.paste_text.delete("1.0", "end")
+        self.step2.grid_remove()
+        self.step_milestone.grid_remove()
+        self.step3.grid_remove()
+        self.step1.grid()
+        self.paste_text.focus_set()
 
     def _start_reading(self) -> None:
         if self._closed:
             return
         paragraphs = split_paragraphs(self.paste_text.get("1.0", "end-1c"))
         if not paragraphs:
-            messagebox.showwarning("Nothing to read", "Paste 8–10 paragraphs first (one per line).", parent=self.win)
+            messagebox.showwarning("Nothing to read", "Type or paste a paragraph first.", parent=self.win)
             return
-        too_long = [
-            i + 1
-            for i, p in enumerate(paragraphs)
-            if len(p.split()) > MAX_PARAGRAPH_WORDS or len(p) > MAX_PARAGRAPH_CHARS
-        ]
-        if too_long:
-            nums = ", ".join(str(i) for i in too_long)
+        if len(paragraphs) > 1:
             messagebox.showwarning(
-                "Paragraph too long",
-                f"Paragraph {nums} is too long to read within 30 s. Split it into shorter paragraphs yourself "
-                "(one paragraph per line) and try again — the app does not split paragraphs.",
+                "One paragraph at a time",
+                "You entered more than one paragraph. Paste or type ONE paragraph here — the next paragraph "
+                "is asked after you record and save this one.",
                 parent=self.win,
             )
             return
-        if len(paragraphs) < 8 and not messagebox.askyesno(
-            "Fewer than 8 paragraphs",
-            f"You pasted {len(paragraphs)} paragraph(s). 8–10 different paragraphs are recommended for a pilot.\n\n"
-            "Continue anyway?",
-            parent=self.win,
-        ):
-            return
-        self._paragraphs = paragraphs
-        self._index = 0
-        self._saved = 0
-        self._saved_s = 0.0
+        self._paragraph = paragraphs[0]
         self.step1.grid_remove()
         self.step3.grid_remove()
+        self.step_milestone.grid_remove()
         self.step2.grid()
         self._show_paragraph()
 
@@ -679,20 +715,24 @@ class ScratchpadDialog:
         self._stop_sound()
         self._clip = None
         self._recording = False
-        self.progress_var.set(f"Paragraph {self._index + 1} of {len(self._paragraphs)}")
+        self.progress_var.set(f"Paragraph {self._number} — read aloud")
         self.segment_text.configure(state="normal")
         self.segment_text.delete("1.0", "end")
-        self.segment_text.insert("1.0", self._paragraphs[self._index])
+        self.segment_text.insert("1.0", self._paragraph or "")
         self.segment_text.configure(state="disabled")
         self._set_recorded_ui(False)
         self.record_status.set("Click Record, read the paragraph above, then stop.")
 
-    def _advance(self) -> None:
-        self._index += 1
-        if self._index >= len(self._paragraphs):
-            self._show_summary()
-        else:
-            self._show_paragraph()
+    def _show_milestone(self) -> None:
+        self._stop_sound()
+        self._clip = None
+        self._recording = False
+        self.step1.grid_remove()
+        self.step2.grid_remove()
+        self.step3.grid_remove()
+        self.step_milestone.grid()
+        plural = "" if self._saved == 1 else "s"
+        self.milestone_var.set(f"Saved {self._saved} clip{plural} ({self._saved_s:.1f} s total)")
 
     def _show_summary(self) -> None:
         self._stop_sound()
@@ -700,23 +740,12 @@ class ScratchpadDialog:
         self._recording = False
         self.step2.grid_remove()
         self.step1.grid_remove()
+        self.step_milestone.grid_remove()
         self.step3.grid()
         plural = "" if self._saved == 1 else "s"
         self.summary_var.set(
             f"Saved {self._saved} clip{plural} ({self._saved_s:.1f} s total) to:\n{training_store.clips_dir()}"
         )
-
-    def _restart(self) -> None:
-        self._paragraphs = []
-        self._index = 0
-        self._clip = None
-        self._saved = 0
-        self._saved_s = 0.0
-        self.step3.grid_remove()
-        self.step2.grid_remove()
-        self.step1.grid()
-        self.paste_text.delete("1.0", "end")
-        self.paste_text.focus_set()
 
     def _set_recorded_ui(self, recorded: bool) -> None:
         state = "normal" if recorded else "disabled"
@@ -757,12 +786,37 @@ class ScratchpadDialog:
         self.record_status.set(f"Recording… 0.0 s (max {MAX_RECORD_SECONDS:.0f} s)")
         self._tick()
 
+    def _reoffer_smaller_paragraph(self) -> None:
+        """Over-limit take was discarded: send the user back to the text with the paragraph to shrink."""
+        original = self._paragraph or ""
+        self._stop_sound()
+        self._clip = None
+        self._recording = False
+        self._paragraph = None
+        self.step2.grid_remove()
+        self.step3.grid_remove()
+        self.step_milestone.grid_remove()
+        self.step1.grid()
+        self.input_head_var.set(f"Paragraph {self._number} — choose a smaller paragraph")
+        self.paste_text.delete("1.0", "end")
+        self.paste_text.insert("1.0", original)
+        messagebox.showwarning(
+            "Paragraph too long",
+            f"That take hit the {MAX_RECORD_SECONDS:.0f} s limit and was not saved. Choose a smaller paragraph — "
+            "split it into shorter paragraphs and record one at a time.",
+            parent=self.win,
+        )
+        self.paste_text.focus_set()
+
     def _tick(self) -> None:
         if self._closed or not self._recording:
             return
         elapsed = time.monotonic() - self._rec_started
         if elapsed >= MAX_RECORD_SECONDS:
-            self._stop_recording()
+            self._abort_recording()
+            self._clip = None
+            self._set_recorded_ui(False)
+            self._reoffer_smaller_paragraph()
             return
         self.record_status.set(f"Recording… {elapsed:.1f} s (max {MAX_RECORD_SECONDS:.0f} s)")
         self._tick_id = self.win.after(100, self._tick)
@@ -785,11 +839,17 @@ class ScratchpadDialog:
             self._set_recorded_ui(False)
             self.record_status.set("Too short — click Record and try again.")
             return
+        if not is_trainable_clip_seconds(duration):
+            self._clip = None
+            self._set_recorded_ui(False)
+            self._reoffer_smaller_paragraph()
+            return
         self._clip = pcm
         self._set_recorded_ui(True)
         if duration >= MAX_RECORD_SECONDS - 0.1:
             self.record_status.set(
-                f"Recorded {duration:.1f} s — hit the {MAX_RECORD_SECONDS:.0f} s limit; re-record if you didn't finish."
+                f"Recorded {duration:.1f} s — close to the {MAX_RECORD_SECONDS:.0f} s limit; "
+                "re-record if you didn't finish the paragraph."
             )
         else:
             self.record_status.set(f"Recorded {duration:.1f} s — play it back or save.")
@@ -823,10 +883,20 @@ class ScratchpadDialog:
             log.warning("playing clip failed: %s", exc)
 
     def _save_and_next(self) -> None:
-        if self._clip is None:
+        if self._clip is None or self._paragraph is None:
             return
-        text = self._paragraphs[self._index]
+        text = self._paragraph
         duration = len(self._clip) / 16000.0
+        if not is_trainable_clip_seconds(duration):
+            self._clip = None
+            self._set_recorded_ui(False)
+            messagebox.showwarning(
+                "Clip not saved",
+                f"This recording is {duration:.1f} s, outside the {MIN_RECORD_SECONDS:.2f}-"
+                f"{MAX_RECORD_SECONDS:.0f} s training range. Split the paragraph into shorter ones and record again.",
+                parent=self.win,
+            )
+            return
         try:
             pair = training_store.save_pair(
                 self._clip,
@@ -848,14 +918,18 @@ class ScratchpadDialog:
         )
         self._saved += 1
         self._saved_s += duration
-        self._advance()
+        if should_offer_milestone(self._saved, self._milestone_prompted):
+            self._milestone_prompted = True
+            self._show_milestone()
+        else:
+            self._show_input()
 
     def _skip(self) -> None:
         if self._recording:
             self._abort_recording()
             self._recording = False
         self._clip = None
-        self._advance()
+        self._show_input()
 
     def _finish(self) -> None:
         if self._closed:

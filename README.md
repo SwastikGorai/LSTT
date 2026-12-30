@@ -13,9 +13,10 @@ Audio and text never leave the machine.
   unsupported models; English, verbatim or clean transcript
 - Paste with clipboard restore, or Unicode typing; rich clipboards are preserved by typing
 - Energy gate for silence, repetition-loop guard, optional experimental live preview
-- Personalization (opt-in, local): **Personalize (scratchpad)…** in the tray menu takes 8–10
-  different paragraphs you paste (one per line), records you reading each paragraph as-is (no
-  app-side splitting), and saves local `(audio, text)` training pairs — no find-and-replace tricks
+- Personalization (opt-in, local): **Personalize (scratchpad)…** in the tray menu asks for one
+  paragraph at a time, records you reading each paragraph as-is (no app-side splitting), and saves
+  local `(audio, text)` training pairs; after 16 saved clips it offers **Save & continue** or
+  **Record more paragraphs** — no find-and-replace tricks
 - Tray app with a settings dialog; the model is external: first run downloads the official Q8_0
   GGUF (~503 MB, SHA-256 verified, resumable) or lets you pick any compatible `.gguf`
 - Self-contained Windows build and per-user installer; the model is not bundled
@@ -50,7 +51,7 @@ in `%APPDATA%\lstt`; models live in `models\` from a source checkout (or
 `%LOCALAPPDATA%\lstt\models` in the installed app); saved scratchpad pairs go to `data\clips` from a
 source checkout (or `%LOCALAPPDATA%\lstt\training\clips` in the installed app). Override with
 `LSTT_CONFIG_DIR` / `LSTT_MODELS_DIR` / `LSTT_TRAINING_DIR`. Each pair is `<id>.wav` (16 kHz mono
-PCM16) + `<id>.json` (`text` = pasted target, `source: "scratchpad"`), stays local, and is deleted
+PCM16) + `<id>.json` (`text` = typed/pasted target, `source: "scratchpad"`), stays local, and is deleted
 by removing its two files.
 
 ## Build
