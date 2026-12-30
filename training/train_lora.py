@@ -130,12 +130,13 @@ def main(argv: list[str] | None = None) -> int:
     linear_names = target_linear_names(model, args.target_modules)
     if not linear_names:
         raise SystemExit(f"no Linear target modules found (target_modules={args.target_modules})")
+    # Generic PeftModel (no task_type): PeftModelForSeq2SeqLM injects input_ids into
+    # CohereAsrV2's forward kwargs and collides with the decoder's own input_ids argument.
     lora_cfg = LoraConfig(
         r=args.rank,
         lora_alpha=args.alpha,
         lora_dropout=args.dropout,
         bias="none",
-        task_type="SEQ_2_SEQ_LM",
         target_modules=linear_names,
         use_dora=args.use_dora,
     )
