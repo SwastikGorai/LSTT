@@ -18,7 +18,7 @@ from lstt.hotkeys import (
     MouseCapture,
     MouseTrigger,
 )
-from lstt.textutil import frame_rms_dbfs, gate_decision, strip_repetition_loop
+from lstt.textutil import frame_rms_dbfs, gate_decision, split_for_reading, strip_repetition_loop
 
 
 class TextUtilTests(unittest.TestCase):
@@ -764,6 +764,128 @@ class CustomEngineTests(unittest.TestCase):
         self.assertEqual(long_text, "stock text")
         self.assertIn(("stock", 36 * 16000), calls)
         self.assertIn(("custom-close",), calls)
+
+
+class TrainingStoreTests(unittest.TestCase):
+    def test_save_list_delete_roundtrip(self):
+        import os
+
+        import lstt.training_store as store
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"LSTT_TRAINING_DIR": td}):
+            pcm = np.array([0.0, 0.5, -0.5, 0.25], dtype=np.float32)
+            pair = store.save_pair(
+                pcm,
+                "  deploy asyncpg  ",
+                "",
+                style="clean",
+                model="m.gguf",
+                created="2026-12-30T00:00:00+00:00",
+                source="scratchpad",
+            )
+            self.assertEqual(pair.text, "deploy asyncpg")
+            self.assertEqual(pair.model_text, "")
+            self.assertEqual(
+                (pair.style, pair.model, pair.created, pair.source),
+                ("clean", "m.gguf", "2026-12-30T00:00:00+00:00", "scratchpad"),
+            )
+            self.assertEqual(pair.wav.parent, Path(td) / "clips")
+            meta = json.loads(pair.meta.read_text(encoding="utf-8"))
+            self.assertEqual(meta["schema"], 1)
+            self.assertEqual(meta["text"], "deploy asyncpg")
+            self.assertEqual(meta["model_text"], "")
+            self.assertEqual(meta["style"], "clean")
+            self.assertEqual(meta["model"], "m.gguf")
+            self.assertEqual(meta["source"], "scratchpad")
+            import wave
+
+            with wave.open(str(pair.wav), "rb") as w:
+                self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate()), (1, 2, 16000))
+                raw = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
+            expected = np.rint(pcm * 32767.0).astype("<i2")
+            self.assertEqual(raw.tolist(), expected.tolist())
+            self.assertEqual(store.list_pairs(), [pair])
+            self.assertTrue(store.delete_pair(pair.id))
+            self.assertEqual(store.list_pairs(), [])
+            self.assertFalse(store.delete_pair(pair.id))
+            self.assertFalse(store.delete_pair("../escape"))
+
+    def test_corrupt_json_and_missing_wav_are_skipped(self):
+        import os
+
+        import lstt.training_store as store
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"LSTT_TRAINING_DIR": td}):
+            pair = store.save_pair(np.zeros(160, dtype=np.float32), "hello", "hello")
+            clips = Path(td) / "clips"
+            (clips / "broken.json").write_text("{not json", encoding="utf-8")
+            (clips / "wrong-schema.json").write_text(json.dumps({"schema": 99, "text": "x"}), encoding="utf-8")
+            (clips / "missing-wav.json").write_text(
+                json.dumps({"schema": 1, "text": "x", "model_text": "x"}), encoding="utf-8"
+            )
+            with self.assertLogs("lstt.training", level="WARNING"):
+                self.assertEqual(store.list_pairs(), [pair])
+
+    def test_failed_save_leaves_no_partial_files(self):
+        import os
+
+        import lstt.training_store as store
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"LSTT_TRAINING_DIR": td}):
+            pair = store.save_pair(np.zeros(160, dtype=np.float32), "first", "first")
+            clips = Path(td) / "clips"
+            before = sorted(p.name for p in clips.iterdir())
+            real_replace = os.replace
+            calls = []
+
+            def flaky(src, dst):
+                calls.append(dst)
+                if len(calls) == 2:
+                    raise OSError("disk full")
+                return real_replace(src, dst)
+
+            with mock.patch.object(store.os, "replace", side_effect=flaky), self.assertRaises(OSError):
+                store.save_pair(np.zeros(160, dtype=np.float32), "second", "second")
+            self.assertEqual(sorted(p.name for p in clips.iterdir()), before)
+            self.assertEqual(store.list_pairs(), [pair])
+
+    def test_empty_corrected_text_is_rejected(self):
+        import os
+
+        import lstt.training_store as store
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"LSTT_TRAINING_DIR": td}):
+            with self.assertRaises(ValueError):
+                store.save_pair(np.zeros(160, dtype=np.float32), "   ", "hello")
+            self.assertEqual(store.list_pairs(), [])
+
+
+class ReadingSplitTests(unittest.TestCase):
+    def test_empty_and_short_text(self):
+        self.assertEqual(split_for_reading(""), [])
+        self.assertEqual(split_for_reading("  \n\n  "), [])
+        short = "Hello world. This is one short paragraph."
+        self.assertEqual(split_for_reading(short), [short])
+        self.assertEqual(split_for_reading("A.\nB."), ["A. B."])
+        self.assertEqual(split_for_reading("A.\n\nB."), ["A.", "B."])
+
+    def test_sentences_split_and_merge_within_limit(self):
+        self.assertEqual(
+            split_for_reading("First sentence. Second sentence.", max_chars=20),
+            ["First sentence.", "Second sentence."],
+        )
+        self.assertEqual(
+            split_for_reading("First sentence. Second sentence.", max_chars=40),
+            ["First sentence. Second sentence."],
+        )
+
+    def test_long_text_and_long_word_limits(self):
+        long_text = " ".join(f"word{i}" for i in range(120)) + "."
+        segments = split_for_reading(long_text, max_chars=40)
+        self.assertGreater(len(segments), 3)
+        self.assertTrue(all(len(s) <= 40 for s in segments))
+        self.assertEqual(" ".join(segments).split(), long_text.split())
+        self.assertEqual(split_for_reading("a" * 50, max_chars=20), ["a" * 20, "a" * 20, "a" * 10])
 
 
 if __name__ == "__main__":

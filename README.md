@@ -13,6 +13,9 @@ Audio and text never leave the machine.
   unsupported models; English, verbatim or clean transcript
 - Paste with clipboard restore, or Unicode typing; rich clipboards are preserved by typing
 - Energy gate for silence, repetition-loop guard, optional experimental live preview
+- Personalization (opt-in, local): **Personalize (scratchpad)…** in the tray menu takes text you
+  paste, splits it into short segments, and records you reading them aloud to save local
+  `(audio, text)` training pairs — no find-and-replace tricks
 - Tray app with a settings dialog; the model is external: first run downloads the official Q8_0
   GGUF (~503 MB, SHA-256 verified, resumable) or lets you pick any compatible `.gguf`
 - Self-contained Windows build and per-user installer; the model is not bundled
@@ -27,14 +30,26 @@ Audio and text never leave the machine.
 
 ## Run
 
+End users run the app directly as an `.exe` (no Python or uv needed):
+
+- Installer: run `dist\LSTTSetup-0.1.0.exe`, then launch **LSTT** from the Start menu/desktop
+  shortcut.
+- Portable: double-click `dist\LSTT\LSTT.exe` (keep the folder together).
+- On first launch, point it at a compatible `.gguf` or let it download the official Q8_0 model
+  (~503 MB) into `%LOCALAPPDATA%\lstt\models`.
+
+From source:
+
 ```powershell
 uv sync
 uv run lstt
 ```
 
 The default shortcut is `Ctrl+Alt+Space` (hold). Settings are in the tray menu. Config and log live
-in `%APPDATA%\lstt`, models in `%LOCALAPPDATA%\lstt\models` (override with `LSTT_CONFIG_DIR` /
-`LSTT_MODELS_DIR`).
+in `%APPDATA%\lstt`, models in `%LOCALAPPDATA%\lstt\models`, and saved scratchpad pairs in
+`%LOCALAPPDATA%\lstt\training\clips` (override with `LSTT_CONFIG_DIR` / `LSTT_MODELS_DIR` /
+`LSTT_TRAINING_DIR`). Each pair is `<id>.wav` (16 kHz mono PCM16) + `<id>.json` (`text` = pasted
+target, `source: "scratchpad"`), stays local, and is deleted by removing its two files.
 
 ## Build
 

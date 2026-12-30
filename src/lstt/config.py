@@ -59,6 +59,19 @@ def models_dir() -> Path:
     return (Path(base) if base else Path.home() / "AppData" / "Local") / "lstt" / "models"
 
 
+def training_dir() -> Path:
+    """Per-user training pairs (survive upgrades/uninstall); override with LSTT_TRAINING_DIR."""
+    override = os.environ.get("LSTT_TRAINING_DIR")
+    if override:
+        return Path(override)
+    base = os.environ.get("LOCALAPPDATA")
+    return (Path(base) if base else Path.home() / "AppData" / "Local") / "lstt" / "training"
+
+
+def lexicon_path() -> Path:
+    return config_dir() / "lexicon.json"
+
+
 def default_model_path() -> Path:
     """Repo model when running from the checkout, else the per-user models folder."""
     if not getattr(sys, "frozen", False):

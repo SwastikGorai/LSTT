@@ -15,7 +15,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from . import engine as engine_mod
-from . import modeldl
+from . import modeldl, training_store
 from .audio import AudioCapture, list_input_devices
 from .config import (
     DEFAULT_MODEL_NAME,
@@ -33,7 +33,7 @@ from .inject import (
     get_foreground_window,
     insert_text,
 )
-from .textutil import gate_decision, strip_repetition_loop
+from .textutil import gate_decision, split_for_reading, strip_repetition_loop
 
 log = logging.getLogger("lstt.app")
 
@@ -85,6 +85,11 @@ class Tray:
                     "Cancel recording",
                     lambda icon, item: app.ui_queue.put(("action", "cancel")),
                     enabled=lambda item: app.state == RECORDING,
+                ),
+                pystray.MenuItem(
+                    "Personalize (scratchpad)…",
+                    lambda icon, item: app.ui_queue.put(("action", "scratchpad")),
+                    enabled=lambda item: app.can_open_settings(),
                 ),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem(
@@ -522,6 +527,353 @@ class SettingsDialog:
             pass
 
 
+MAX_SEGMENT_CHARS = 200
+MAX_RECORD_SECONDS = 30.0
+MIN_RECORD_SECONDS = 0.25
+
+
+class ScratchpadDialog:
+    """Two-step calibration: paste text, then read each segment aloud to save local training pairs."""
+
+    def __init__(self, app: LsttApp):
+        self.app = app
+        self._closed = False
+        self._segments: list[str] = []
+        self._index = 0
+        self._clip = None
+        self._wav: bytes | None = None
+        self._recording = False
+        self._rec_started = 0.0
+        self._tick_id: str | None = None
+        self._saved = 0
+        self._saved_s = 0.0
+        self.win = tk.Toplevel(app.root)
+        self.win.title("LSTT — Personalize (scratchpad)")
+        self.win.resizable(False, False)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.outer = ttk.Frame(self.win, padding=14)
+        self.outer.grid(row=0, column=0, sticky="nsew")
+        self._build_step1()
+        self._build_step2()
+        self._build_step3()
+        self.win.update_idletasks()
+        w = self.win.winfo_reqwidth()
+        x = max(0, (self.win.winfo_screenwidth() - w) // 2)
+        y = max(0, (self.win.winfo_screenheight() - self.win.winfo_reqheight()) // 3)
+        self.win.geometry(f"+{x}+{y}")
+        self.win.lift()
+        self.win.focus_force()
+
+    def _build_step1(self) -> None:
+        self.step1 = ttk.Frame(self.outer)
+        self.step1.grid(row=0, column=0, sticky="nsew")
+        ttk.Label(
+            self.step1,
+            text="Step 1 — paste the text you want to dictate later",
+            font=("Segoe UI", 11, "bold"),
+        ).grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            self.step1,
+            text="Paste a paragraph or your own sentences, including names and technical terms you use. "
+            "We'll split it into short segments (~200 characters) for you to read aloud in step 2, "
+            "and save each recording with its text as a local training pair.",
+            wraplength=560,
+            justify="left",
+            foreground="#555555",
+        ).grid(row=1, column=0, sticky="w", pady=(6, 8))
+        self.paste_text = tk.Text(self.step1, width=72, height=10, wrap="word", font=("Segoe UI", 10))
+        self.paste_text.grid(row=2, column=0, sticky="nsew")
+        self.paste_text.focus_set()
+        btns = ttk.Frame(self.step1)
+        btns.grid(row=3, column=0, sticky="e", pady=(10, 0))
+        ttk.Button(btns, text="Cancel", command=self.close).pack(side="left", padx=(0, 8))
+        ttk.Button(btns, text="Next: read & record →", command=self._start_reading).pack(side="left")
+
+    def _build_step2(self) -> None:
+        self.step2 = ttk.Frame(self.outer)
+        self.step2.grid(row=0, column=0, sticky="nsew")
+        self.step2.grid_remove()
+        self.progress_var = tk.StringVar()
+        ttk.Label(self.step2, textvariable=self.progress_var, font=("Segoe UI", 11, "bold")).grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(
+            self.step2,
+            text="Read this text aloud, then click Record and stop when you're done.",
+            foreground="#555555",
+        ).grid(row=1, column=0, sticky="w", pady=(4, 6))
+        self.segment_text = tk.Text(
+            self.step2, width=68, height=6, wrap="word", font=("Segoe UI", 13), state="disabled"
+        )
+        self.segment_text.grid(row=2, column=0, sticky="nsew")
+        self.record_status = tk.StringVar(value="")
+        ttk.Label(self.step2, textvariable=self.record_status, foreground="#333333").grid(
+            row=3, column=0, sticky="w", pady=(8, 6)
+        )
+        btns = ttk.Frame(self.step2)
+        btns.grid(row=4, column=0, sticky="ew")
+        self.record_btn = ttk.Button(btns, text="● Record", command=self._toggle_record)
+        self.record_btn.pack(side="left")
+        self.play_btn = ttk.Button(btns, text="▶ Play", command=self._play, state="disabled")
+        self.play_btn.pack(side="left", padx=(8, 0))
+        ttk.Button(btns, text="Finish", command=self._finish).pack(side="right")
+        ttk.Button(btns, text="Skip", command=self._skip).pack(side="right", padx=(0, 16))
+        self.save_btn = ttk.Button(btns, text="Save & next →", command=self._save_and_next, state="disabled")
+        self.save_btn.pack(side="right", padx=(0, 8))
+
+    def _build_step3(self) -> None:
+        self.step3 = ttk.Frame(self.outer)
+        self.step3.grid(row=0, column=0, sticky="nsew")
+        self.step3.grid_remove()
+        ttk.Label(self.step3, text="Calibration clips saved", font=("Segoe UI", 11, "bold")).grid(
+            row=0, column=0, sticky="w"
+        )
+        self.summary_var = tk.StringVar()
+        ttk.Label(self.step3, textvariable=self.summary_var, wraplength=540, justify="left").grid(
+            row=1, column=0, sticky="w", pady=(8, 10)
+        )
+        btns = ttk.Frame(self.step3)
+        btns.grid(row=2, column=0, sticky="e")
+        ttk.Button(btns, text="Read another text", command=self._restart).pack(side="left", padx=(0, 8))
+        ttk.Button(btns, text="Done", command=self.close).pack(side="left")
+
+    def _start_reading(self) -> None:
+        if self._closed:
+            return
+        segments = split_for_reading(self.paste_text.get("1.0", "end-1c"), max_chars=MAX_SEGMENT_CHARS)
+        if not segments:
+            messagebox.showwarning("Nothing to read", "Paste some text first.", parent=self.win)
+            return
+        self._segments = segments
+        self._index = 0
+        self._saved = 0
+        self._saved_s = 0.0
+        self.step1.grid_remove()
+        self.step3.grid_remove()
+        self.step2.grid()
+        self._show_segment()
+
+    def _show_segment(self) -> None:
+        self._stop_sound()
+        self._clip = None
+        self._recording = False
+        self.progress_var.set(f"Segment {self._index + 1} of {len(self._segments)}")
+        self.segment_text.configure(state="normal")
+        self.segment_text.delete("1.0", "end")
+        self.segment_text.insert("1.0", self._segments[self._index])
+        self.segment_text.configure(state="disabled")
+        self._set_recorded_ui(False)
+        self.record_status.set("Click Record, read the text above, then stop.")
+
+    def _advance(self) -> None:
+        self._index += 1
+        if self._index >= len(self._segments):
+            self._show_summary()
+        else:
+            self._show_segment()
+
+    def _show_summary(self) -> None:
+        self._stop_sound()
+        self._clip = None
+        self._recording = False
+        self.step2.grid_remove()
+        self.step1.grid_remove()
+        self.step3.grid()
+        plural = "" if self._saved == 1 else "s"
+        self.summary_var.set(
+            f"Saved {self._saved} clip{plural} ({self._saved_s:.1f} s total) to:\n{training_store.clips_dir()}"
+        )
+
+    def _restart(self) -> None:
+        self._segments = []
+        self._index = 0
+        self._clip = None
+        self._saved = 0
+        self._saved_s = 0.0
+        self.step3.grid_remove()
+        self.step2.grid_remove()
+        self.step1.grid()
+        self.paste_text.delete("1.0", "end")
+        self.paste_text.focus_set()
+
+    def _set_recorded_ui(self, recorded: bool) -> None:
+        state = "normal" if recorded else "disabled"
+        self.play_btn.configure(state=state)
+        self.save_btn.configure(state=state)
+        if not self._recording:
+            self.record_btn.configure(text="● Re-record" if recorded else "● Record")
+
+    def _toggle_record(self) -> None:
+        if self._closed:
+            return
+        if self._recording:
+            self._stop_recording()
+        else:
+            self._begin_recording()
+
+    def _begin_recording(self) -> None:
+        audio = self.app.audio
+        if audio is None:
+            try:
+                audio = AudioCapture(self.app.config.mic)
+                self.app.audio = audio
+            except Exception as exc:
+                log.warning("microphone unavailable for scratchpad: %s", exc)
+                messagebox.showerror("Microphone unavailable", f"Could not open microphone:\n{exc}", parent=self.win)
+                return
+        self._stop_sound()
+        try:
+            audio.start()
+        except Exception as exc:
+            messagebox.showerror("Could not start recording", str(exc), parent=self.win)
+            return
+        self._clip = None
+        self._recording = True
+        self._rec_started = time.monotonic()
+        self._set_recorded_ui(False)
+        self.record_btn.configure(text="■ Stop & use")
+        self.record_status.set(f"Recording… 0.0 s (max {MAX_RECORD_SECONDS:.0f} s)")
+        self._tick()
+
+    def _tick(self) -> None:
+        if self._closed or not self._recording:
+            return
+        elapsed = time.monotonic() - self._rec_started
+        if elapsed >= MAX_RECORD_SECONDS:
+            self._stop_recording()
+            return
+        self.record_status.set(f"Recording… {elapsed:.1f} s (max {MAX_RECORD_SECONDS:.0f} s)")
+        self._tick_id = self.win.after(100, self._tick)
+
+    def _stop_recording(self) -> None:
+        if not self._recording:
+            return
+        self._recording = False
+        if self._tick_id is not None:
+            try:
+                self.win.after_cancel(self._tick_id)
+            except tk.TclError:
+                pass
+            self._tick_id = None
+        audio = self.app.audio
+        pcm = audio.stop() if audio is not None else None
+        duration = 0.0 if pcm is None else len(pcm) / 16000.0
+        if pcm is None or duration < MIN_RECORD_SECONDS:
+            self._clip = None
+            self._set_recorded_ui(False)
+            self.record_status.set("Too short — click Record and try again.")
+            return
+        self._clip = pcm
+        self._set_recorded_ui(True)
+        self.record_status.set(f"Recorded {duration:.1f} s — play it back or save.")
+
+    def _abort_recording(self) -> None:
+        if self._recording:
+            self._recording = False
+            if self._tick_id is not None:
+                try:
+                    self.win.after_cancel(self._tick_id)
+                except tk.TclError:
+                    pass
+                self._tick_id = None
+        audio = self.app.audio
+        if audio is not None:
+            try:
+                audio.cancel()
+            except Exception:
+                log.exception("canceling scratchpad recording failed")
+
+    def _play(self) -> None:
+        if self._clip is None:
+            return
+        try:
+            import winsound
+
+            wav = training_store.pcm16_wav_bytes(self._clip, training_store.SAMPLE_RATE)
+            self._wav = wav
+            winsound.PlaySound(wav, winsound.SND_MEMORY | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        except Exception as exc:
+            log.warning("playing clip failed: %s", exc)
+
+    def _save_and_next(self) -> None:
+        if self._clip is None:
+            return
+        text = self._segments[self._index]
+        duration = len(self._clip) / 16000.0
+        try:
+            pair = training_store.save_pair(
+                self._clip,
+                text,
+                "",
+                style=self.app.config.style,
+                model=resolve_model_path(self.app.config).name,
+                source="scratchpad",
+            )
+        except Exception as exc:
+            log.exception("saving scratchpad pair failed")
+            messagebox.showerror("Could not save", str(exc), parent=self.win)
+            return
+        log.info(
+            "saved training pair %s (%.1fs, %d chars, source=scratchpad)",
+            pair.id,
+            duration,
+            len(text),
+        )
+        self._saved += 1
+        self._saved_s += duration
+        self._advance()
+
+    def _skip(self) -> None:
+        if self._recording:
+            self._abort_recording()
+            self._recording = False
+        self._clip = None
+        self._advance()
+
+    def _finish(self) -> None:
+        if self._closed:
+            return
+        if self._recording:
+            self._abort_recording()
+            self._recording = False
+            self._clip = None
+        if self._saved > 0:
+            self._show_summary()
+        else:
+            self.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._abort_recording()
+        self._stop_sound()
+        self._closed = True
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+        self.app.scratchpad_finished(self)
+
+    def dispose(self) -> None:
+        if self._closed:
+            return
+        self._abort_recording()
+        self._stop_sound()
+        self._closed = True
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+    def _stop_sound(self) -> None:
+        try:
+            import winsound
+
+            winsound.PlaySound(None, 0)
+        except Exception:
+            pass
+
+
 @dataclass(frozen=True)
 class _Job:
     pcm: object
@@ -622,6 +974,7 @@ class LsttApp:
         self._shutdown_done = False
         self.settings_open = False
         self.dialog: SettingsDialog | None = None
+        self.scratch_dialog: ScratchpadDialog | None = None
         self._prev_fg = 0
         self.engine: engine_mod.Transcriber | None = None
         self.audio: AudioCapture | None = None
@@ -738,6 +1091,12 @@ class LsttApp:
             except Exception:
                 log.exception("disposing settings dialog failed")
             self.dialog = None
+        if self.scratch_dialog is not None:
+            try:
+                self.scratch_dialog.dispose()
+            except Exception:
+                log.exception("disposing scratchpad dialog failed")
+            self.scratch_dialog = None
         if self.overlay is not None:
             try:
                 self.overlay.dispose()
@@ -1185,10 +1544,25 @@ class LsttApp:
             self.jobs.put(_Reload(resolve_model_path(new_cfg), resolve_model_path(old), old))
         return True, ""
 
-    def dialog_finished(self, dialog: SettingsDialog) -> None:
-        if self.dialog is not dialog:
+    def _open_scratchpad(self) -> None:
+        with self._lock:
+            if self.state != IDLE or self.settings_open or self._closing or self.scratch_dialog is not None:
+                return
+            self.settings_open = True
+        self._prev_fg = get_foreground_window()
+        self._stop_trigger()
+        try:
+            self.scratch_dialog = ScratchpadDialog(self)
+        except Exception:
+            log.exception("opening scratchpad dialog failed")
+            self.scratch_dialog = None
+            with self._lock:
+                self.settings_open = False
+            self._start_trigger()
             return
-        self.dialog = None
+        self._refresh_tray()
+
+    def _dialog_closed(self) -> None:
         with self._lock:
             self.settings_open = False
             can_start = self.state == IDLE and not self._closing
@@ -1199,6 +1573,18 @@ class LsttApp:
         self._refresh_tray()
         if prev:
             self.root.after(80, lambda: _restore_foreground(prev))
+
+    def dialog_finished(self, dialog: SettingsDialog) -> None:
+        if self.dialog is not dialog:
+            return
+        self.dialog = None
+        self._dialog_closed()
+
+    def scratchpad_finished(self, dialog: ScratchpadDialog) -> None:
+        if self.scratch_dialog is not dialog:
+            return
+        self.scratch_dialog = None
+        self._dialog_closed()
 
     def _poll_ui(self) -> None:
         try:
@@ -1224,6 +1610,8 @@ class LsttApp:
                 self._open_settings()
             elif payload == "cancel":
                 self._cancel_recording_external()
+            elif payload == "scratchpad":
+                self._open_scratchpad()
             elif payload == "quit":
                 self.shutdown()
         elif kind == "capture_done":
