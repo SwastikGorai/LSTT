@@ -304,6 +304,47 @@ class TrainingPipelineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 train_lora.load_split(root / "data" / "export")
 
+    def test_hf_to_original_checkpoint_keys(self):
+        from training import merge_export as me
+
+        cases = [
+            ("model.encoder.subsampler.layers.0.weight", "encoder.pre_encode.conv.0.weight"),
+            ("model.encoder.subsampler.linear.weight", "encoder.pre_encode.out.weight"),
+            ("model.encoder.out_norm.weight", "encoder.final_norm.weight"),
+            ("model.encoder.layers.0.self_attn.q_proj.weight", "encoder.layers.0.self_attn.linear_q.weight"),
+            ("model.encoder.layers.0.conv.norm.running_mean", "encoder.layers.0.conv.batch_norm.running_mean"),
+            ("model.decoder.embed_tokens.weight", "transf_decoder._decoder.embedding.token_embedding.weight"),
+            ("model.decoder.norm.weight", "transf_decoder._decoder.final_norm.weight"),
+            ("model.decoder.layers.2.input_layernorm.weight", "transf_decoder._decoder.layers.2.self_norm.weight"),
+            (
+                "model.decoder.layers.2.self_attn.q_proj.weight",
+                "transf_decoder._decoder.layers.2.self_attention.q_proj.weight",
+            ),
+            (
+                "model.decoder.layers.2.post_attention_layernorm.weight",
+                "transf_decoder._decoder.layers.2.cross_norm.weight",
+            ),
+            (
+                "model.decoder.layers.2.encoder_attn.q_proj.weight",
+                "transf_decoder._decoder.layers.2.cross_attention.q_proj.weight",
+            ),
+            ("model.decoder.layers.2.final_layernorm.weight", "transf_decoder._decoder.layers.2.ffn_norm.weight"),
+            ("model.decoder.layers.2.mlp.gate_proj.weight", "transf_decoder._decoder.layers.2.ffn.gate_proj.weight"),
+            ("model.multi_modal_projector.linear.weight", "transf_decoder._decoder.encoder_bridge.weight"),
+            ("alignment_head.word_timestamp_head.8.weight", "aux_ctc.heads.8.net.1.weight"),
+            ("alignment_head.projector.encoder_projection.weight", "aux_ctc.boundary_head.enc_proj.weight"),
+            ("alignment_head.projector.subframe_embeddings", "aux_ctc.boundary_head.sub"),
+            ("alignment_head.projector.mel_projection.weight", "aux_ctc.boundary_head.mel_proj.weight"),
+            (
+                "alignment_head.word_boundary_head.blocks.0.pointwise_conv.weight",
+                "aux_ctc.boundary_head.blocks.0.pw.weight",
+            ),
+            ("alignment_head.word_boundary_head.classifier.weight", "aux_ctc.boundary_head.out.weight"),
+        ]
+        for hf_key, orig_key in cases:
+            self.assertEqual(me.hf_to_original_key(hf_key), orig_key)
+        self.assertIsNone(me.hf_to_original_key("proj_out.weight"))
+
     def test_colab_bundle_contents_and_notebook(self):
         from training import make_colab_bundle
 

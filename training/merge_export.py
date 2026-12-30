@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,67 @@ EXTRA_HF_FILES = (
     "special_tokens_map.json",
     "chat_template.jinja",
 )
+
+
+def hf_to_original_key(key: str) -> str | None:
+    """Map a merged Transformers state-dict key back to the NeMo-style name the GGUF converter expects."""
+    if key == "proj_out.weight":
+        return None  # tied alias of model.decoder.embed_tokens.weight
+    if key.startswith("model."):
+        key = key[len("model.") :]
+    if key.startswith("encoder."):
+        key = re.sub(r"^encoder\.subsampler\.layers\.", "encoder.pre_encode.conv.", key)
+        key = re.sub(r"^encoder\.subsampler\.linear\.", "encoder.pre_encode.out.", key)
+        key = re.sub(r"^encoder\.out_norm\.", "encoder.final_norm.", key)
+        for hf_name, orig_name in (
+            ("q_proj", "linear_q"),
+            ("k_proj", "linear_k"),
+            ("v_proj", "linear_v"),
+            ("o_proj", "linear_out"),
+        ):
+            key = re.sub(rf"^encoder\.(.+)\.self_attn\.{hf_name}(?=\.)", rf"encoder.\1.self_attn.{orig_name}", key)
+        key = key.replace(".conv.norm.", ".conv.batch_norm.")
+        return key
+    if key.startswith("decoder."):
+        key = re.sub(r"^decoder\.embed_tokens\.", "transf_decoder._decoder.embedding.token_embedding.", key)
+        key = re.sub(r"^decoder\.norm\.", "transf_decoder._decoder.final_norm.", key)
+        key = re.sub(
+            r"^decoder\.layers\.(\d+)\.input_layernorm\.", r"transf_decoder._decoder.layers.\1.self_norm.", key
+        )
+        key = re.sub(r"^decoder\.layers\.(\d+)\.self_attn\.", r"transf_decoder._decoder.layers.\1.self_attention.", key)
+        key = re.sub(
+            r"^decoder\.layers\.(\d+)\.post_attention_layernorm\.",
+            r"transf_decoder._decoder.layers.\1.cross_norm.",
+            key,
+        )
+        key = re.sub(
+            r"^decoder\.layers\.(\d+)\.encoder_attn\.", r"transf_decoder._decoder.layers.\1.cross_attention.", key
+        )
+        key = re.sub(r"^decoder\.layers\.(\d+)\.final_layernorm\.", r"transf_decoder._decoder.layers.\1.ffn_norm.", key)
+        key = re.sub(r"^decoder\.layers\.(\d+)\.mlp\.", r"transf_decoder._decoder.layers.\1.ffn.", key)
+        key = re.sub(r"^decoder\.layers\.", "transf_decoder._decoder.layers.", key)
+        return key
+    if key.startswith("multi_modal_projector.linear."):
+        return re.sub(r"^multi_modal_projector\.linear\.", "transf_decoder._decoder.encoder_bridge.", key)
+    if key.startswith("alignment_head."):
+        key = re.sub(r"^alignment_head\.word_timestamp_head\.(\d+)\.", r"aux_ctc.heads.\1.net.1.", key)
+        key = re.sub(r"^alignment_head\.projector\.encoder_projection\.", "aux_ctc.boundary_head.enc_proj.", key)
+        key = re.sub(r"^alignment_head\.projector\.subframe_embeddings", "aux_ctc.boundary_head.sub", key)
+        key = re.sub(r"^alignment_head\.projector\.mel_projection\.", "aux_ctc.boundary_head.mel_proj.", key)
+        key = re.sub(
+            r"^alignment_head\.word_boundary_head\.blocks\.(\d+)\.norm\.", r"aux_ctc.boundary_head.blocks.\1.norm.", key
+        )
+        key = re.sub(
+            r"^alignment_head\.word_boundary_head\.blocks\.(\d+)\.conv\.", r"aux_ctc.boundary_head.blocks.\1.conv.", key
+        )
+        key = re.sub(
+            r"^alignment_head\.word_boundary_head\.blocks\.(\d+)\.pointwise_conv\.",
+            r"aux_ctc.boundary_head.blocks.\1.pw.",
+            key,
+        )
+        key = re.sub(r"^alignment_head\.word_boundary_head\.classifier\.", "aux_ctc.boundary_head.out.", key)
+        return key
+    return key
 
 
 def sha256_file(path: Path) -> str:
@@ -64,22 +126,48 @@ def main(argv: list[str] | None = None) -> int:
         base = AutoModelForSpeechSeq2Seq.from_pretrained(args.base_model, torch_dtype=torch.float32, **load_kwargs)
     model = PeftModel.from_pretrained(base, args.adapter)
     model = model.merge_and_unload()
-    model.to(torch.bfloat16)
-    model.save_pretrained(hf_dir, safe_serialization=True)
-    processor.save_pretrained(hf_dir)
-    try:
-        from huggingface_hub import snapshot_download
 
-        snap = Path(
-            snapshot_download(
-                args.base_model, revision=args.revision, allow_patterns=[*EXTRA_HF_FILES, "*.json", "*.jinja"]
-            )
+    from huggingface_hub import snapshot_download
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    snap = Path(
+        snapshot_download(
+            args.base_model,
+            revision=args.revision,
+            allow_patterns=[*EXTRA_HF_FILES, "*.json", "*.jinja", "alignment_tokenizer/*", "model.safetensors"],
         )
-        for name in EXTRA_HF_FILES:
-            if not (hf_dir / name).exists() and (snap / name).is_file():
-                shutil.copy2(snap / name, hf_dir / name)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[merge] warning: could not copy extra HF files from snapshot: {exc}", flush=True)
+    )
+    original_safetensors = snap / "model.safetensors"
+    with safe_open(str(original_safetensors), framework="pt") as f:
+        expected_keys = set(f.keys())
+    mapped: dict = {}
+    skipped: list[str] = []
+    for key, tensor in model.state_dict().items():
+        orig = hf_to_original_key(key)
+        if orig is None or orig.endswith("num_batches_tracked"):
+            skipped.append(key)
+            continue
+        if orig not in expected_keys:
+            raise SystemExit(f"mapped tensor {key!r} -> {orig!r} not found in original checkpoint")
+        mapped[orig] = tensor.detach().to("cpu").contiguous()
+    required = {k for k in expected_keys if not k.endswith("num_batches_tracked")}
+    missing = sorted(required - set(mapped))
+    if missing:
+        raise SystemExit(f"merged checkpoint is missing {len(missing)} original tensors, e.g. {missing[:5]}")
+    out_state = {k: (v.to(torch.bfloat16) if v.is_floating_point() else v) for k, v in mapped.items()}
+    save_file(out_state, str(hf_dir / "model.safetensors"), metadata={"format": "pt"})
+    processor.save_pretrained(hf_dir)
+    for name in EXTRA_HF_FILES:
+        src = snap / name
+        if src.is_file():
+            shutil.copy2(src, hf_dir / name)
+    if (snap / "alignment_tokenizer").is_dir():
+        dest_align = hf_dir / "alignment_tokenizer"
+        if dest_align.exists():
+            shutil.rmtree(dest_align)
+        shutil.copytree(snap / "alignment_tokenizer", dest_align)
+    print(f"[merge] saved merged HF checkpoint ({len(out_state)} tensors, skipped {skipped}) -> {hf_dir}", flush=True)
 
     provenance_path = out_dir / "provenance.json"
     provenance = json.loads(provenance_path.read_text(encoding="utf-8")) if provenance_path.is_file() else {}
