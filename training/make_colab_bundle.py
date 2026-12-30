@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 
 def build_bundle(root: Path = ROOT, out: Path | None = None) -> Path:
@@ -73,7 +76,9 @@ def build_bundle(root: Path = ROOT, out: Path | None = None) -> Path:
             rec = json.loads(line)
             zf.write(export / rec["wav"], f"data/export/{rec['wav']}")
 
-        zf.write(converter, "third_party/convert-cohere_v2.py")
+        from training.convert_compat import patch_converter_source
+
+        zf.writestr("third_party/convert-cohere_v2.py", patch_converter_source(converter.read_text(encoding="utf-8")))
         for lib_name in ("__init__.py", "hf_source.py", "gguf_common.py"):
             zf.write(root / "build" / "fork" / "scripts" / "lib" / lib_name, f"third_party/lib/{lib_name}")
     return out

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,11 +13,44 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import model_common as mc  # noqa: E402
 
-ROOT = mc.ROOT
-if str(ROOT / "src") not in sys.path:
-    sys.path.insert(0, str(ROOT / "src"))
+_WORD_RE = re.compile(r"\S+")
 
-from lstt.textutil import strip_repetition_loop  # noqa: E402
+
+def _norm_word(token: str) -> str:
+    return re.sub(r"[^\w']+", "", token.lower()).strip("'")
+
+
+def strip_repetition_loop(text: str, *, min_repeats: int = 8, max_phrase: int = 3) -> str:
+    """Same conservative repetition guard as lstt.textutil (kept local so the script is standalone)."""
+    if not text or min_repeats < 2:
+        return text
+    matches = list(_WORD_RE.finditer(text))
+    words = [_norm_word(m.group()) for m in matches]
+    total = len(words)
+    for start in range(total):
+        for plen in range(1, max_phrase + 1):
+            if start + plen * min_repeats > total:
+                break
+            phrase = words[start : start + plen]
+            if any(not w for w in phrase):
+                continue
+            count = 1
+            while True:
+                j = start + count * plen
+                if j + plen <= total and words[j : j + plen] == phrase:
+                    count += 1
+                else:
+                    break
+            if count < min_repeats:
+                continue
+            keep_end = matches[start + plen - 1].end()
+            suffix_idx = start + count * plen
+            if suffix_idx < total:
+                suffix_start = matches[suffix_idx].start()
+                return text[:keep_end] + " " + text[suffix_start:]
+            tail = text[matches[total - 1].end() :]
+            return text[:keep_end] + (tail if tail.strip() else "")
+    return text
 
 
 def _load(path: str) -> dict:

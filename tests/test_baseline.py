@@ -27,6 +27,32 @@ def _write_wav(path: Path, seconds: float, sample_rate: int = 16000) -> None:
         w.writeframes(frames.tobytes())
 
 
+CONVERTER_SAMPLE = (
+    "def ctc_vocabulary(tok, P) -> dict[str, int]:\n    pass\n\n"
+    "def check_alignment_tokenizer(model_dir, ctc_vocab):\n    blank = len(ctc_vocab)\n\n"
+    "    if tuple(styles) != P.TRANSCRIPT_MODES:\n        pass\n"
+    "    if template[0] != P.SPM_WORD_START:\n        pass\n"
+    "    ctc_vocab = ctc_vocabulary(tok, P)\n"
+    "    ctc_pieces = [None] * len(ctc_vocab)\n"
+    "    for piece, i in ctc_vocab.items():\n"
+    "        ctc_pieces[i] = piece\n"
+    "    blank_id = len(ctc_pieces)\n"
+    '    if blank_id + 1 != hp["ts_classes"]:\n'
+    "        raise ValueError(f\"CTC vocab {blank_id} + blank != word_timestamp_vocab_size {hp['ts_classes']}\")\n"
+    "    # Per tokenizer id, the label _map_to_ctc_labels gives that piece when it\n"
+    "    # appears in the tokenization of a normalized word.\n"
+    "    token_to_label = []\n"
+    "    for i, piece in enumerate(tokens):\n"
+    "        p = P.CTC_UNKNOWN_PIECE if piece == tok.unk_token else P._normalize_ctc_piece(piece)\n"
+    "        if p in ctc_vocab:\n"
+    "            token_to_label.append(ctc_vocab[p])\n"
+    "        elif p:\n"
+    "            token_to_label.append(CTC_LABEL_MISSING)\n"
+    "        else:\n"
+    "            token_to_label.append(CTC_LABEL_NONE)"
+)
+
+
 class ExportDatasetTests(unittest.TestCase):
     def _save_pairs(self, td: str, count: int = 6) -> Path:
         from lstt import training_store
@@ -345,6 +371,18 @@ class TrainingPipelineTests(unittest.TestCase):
             self.assertEqual(me.hf_to_original_key(hf_key), orig_key)
         self.assertIsNone(me.hf_to_original_key("proj_out.weight"))
 
+    def test_converter_compat_patch(self):
+        from training.convert_compat import patch_converter_source
+
+        patched = patch_converter_source(CONVERTER_SAMPLE)
+        self.assertIn("def ctc_vocabulary(tok, proc)", patched)
+        self.assertIn("ctc_vocabulary(tok, proc)", patched)
+        self.assertNotIn("P.SPM_WORD_START", patched)
+        self.assertNotIn("P.TRANSCRIPT_MODES", patched)
+        self.assertNotIn("P._normalize_ctc_piece", patched)
+        self.assertIn("blank = max(ctc_vocab.values()) + 1", patched)
+        self.assertEqual(patch_converter_source(patched), patched)
+
     def test_colab_bundle_contents_and_notebook(self):
         from training import make_colab_bundle
 
@@ -395,7 +433,7 @@ class TrainingPipelineTests(unittest.TestCase):
             ):
                 p = root / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text("", encoding="utf-8")
+                p.write_text(CONVERTER_SAMPLE if rel.endswith("convert-cohere_v2.py") else "", encoding="utf-8")
             out = make_colab_bundle.build_bundle(root)
             self.assertEqual(out, root / "data" / "colab" / "lstt-colab-bundle.zip")
             with zipfile.ZipFile(out) as zf:
