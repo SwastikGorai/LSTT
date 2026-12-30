@@ -43,6 +43,8 @@ class VkCtx {
     uint32_t qfamily = 0;
     VkCommandPool cmdPool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
+    std::vector<VkCommandBuffer> cmdSlots;
+    VkCommandBuffer cmdOne = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkQueryPool qpool = VK_NULL_HANDLE;
     VkDescriptorSetLayout descLayout = VK_NULL_HANDLE;
@@ -52,8 +54,14 @@ class VkCtx {
     VkPhysicalDeviceMemoryProperties memProps{};
     std::string shaderDir;
     std::string devName;
+    std::string driverName;
+    uint32_t driverVersion = 0;
     std::unordered_map<std::string, VkPipeline> pipes;
     bool profile = false;
+    bool pipeInfoExt = false;
+    PFN_vkGetPipelineExecutablePropertiesKHR pfnExecProps = nullptr;
+    PFN_vkGetPipelineExecutableStatisticsKHR pfnExecStats = nullptr;
+    PFN_vkGetPipelineExecutableInternalRepresentationsKHR pfnExecReps = nullptr;
     uint32_t qidx = 0;
     std::vector<std::string> profNames;
 
@@ -95,6 +103,12 @@ class VkCtx {
         vkGetPhysicalDeviceProperties(phys, &props);
         devName = props.deviceName;
         tsPeriod = props.limits.timestampPeriod;
+        VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        props2.pNext = &dp;
+        vkGetPhysicalDeviceProperties2(phys, &props2);
+        driverName = dp.driverName;
+        driverVersion = props2.properties.driverVersion;
         vkGetPhysicalDeviceMemoryProperties(phys, &memProps);
 
         uint32_t qc = 0;
@@ -110,6 +124,19 @@ class VkCtx {
             }
         if (!ok) throw std::runtime_error("no compute queue");
 
+        // optional VK_KHR_pipeline_executable_properties for --pipe-info introspection
+        bool hasPep = false;
+        {
+            uint32_t ec = 0;
+            vkEnumerateDeviceExtensionProperties(phys, nullptr, &ec, nullptr);
+            std::vector<VkExtensionProperties> exts(ec);
+            vkEnumerateDeviceExtensionProperties(phys, nullptr, &ec, exts.data());
+            for (const auto& e : exts)
+                if (std::strcmp(e.extensionName, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME) == 0) hasPep = true;
+        }
+        VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pepf{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+
         // features needed: f16 in storage structs, int8/16, dot product
         VkPhysicalDeviceShaderFloat16Int8Features f16i8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
         VkPhysicalDevice16BitStorageFeatures b16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
@@ -121,6 +148,7 @@ class VkCtx {
         f16i8.pNext = &b16;
         b16.pNext = &b8;
         b8.pNext = &dotf;
+        if (hasPep) dotf.pNext = &pepf;
         vkGetPhysicalDeviceFeatures2(phys, &f2);
         f2.features.shaderInt16 = f2.features.shaderInt16 ? VK_TRUE : VK_FALSE;
         f16i8.shaderFloat16 = f16i8.shaderFloat16 ? VK_TRUE : VK_FALSE;
@@ -128,6 +156,10 @@ class VkCtx {
         b16.storageBuffer16BitAccess = b16.storageBuffer16BitAccess ? VK_TRUE : VK_FALSE;
         b8.storageBuffer8BitAccess = b8.storageBuffer8BitAccess ? VK_TRUE : VK_FALSE;
         dotf.shaderIntegerDotProduct = dotf.shaderIntegerDotProduct ? VK_TRUE : VK_FALSE;
+        if (hasPep) {
+            pepf.pipelineExecutableInfo = pepf.pipelineExecutableInfo ? VK_TRUE : VK_FALSE;
+            if (!pepf.pipelineExecutableInfo) hasPep = false;
+        }
 
         const float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -138,8 +170,22 @@ class VkCtx {
         dci.pNext = &f2;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
+        const char* pepName = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
+        if (hasPep) {
+            dci.enabledExtensionCount = 1;
+            dci.ppEnabledExtensionNames = &pepName;
+        }
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &dev));
         vkGetDeviceQueue(dev, qfamily, 0, &queue);
+        if (hasPep) {
+            pfnExecProps = reinterpret_cast<PFN_vkGetPipelineExecutablePropertiesKHR>(
+                vkGetDeviceProcAddr(dev, "vkGetPipelineExecutablePropertiesKHR"));
+            pfnExecStats = reinterpret_cast<PFN_vkGetPipelineExecutableStatisticsKHR>(
+                vkGetDeviceProcAddr(dev, "vkGetPipelineExecutableStatisticsKHR"));
+            pfnExecReps = reinterpret_cast<PFN_vkGetPipelineExecutableInternalRepresentationsKHR>(
+                vkGetDeviceProcAddr(dev, "vkGetPipelineExecutableInternalRepresentationsKHR"));
+            pipeInfoExt = pfnExecProps && pfnExecStats && pfnExecReps;
+        }
 
         VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -148,8 +194,11 @@ class VkCtx {
         VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         cbai.commandPool = cmdPool;
         cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cbai.commandBufferCount = 1;
-        VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &cmd));
+        cbai.commandBufferCount = 6;  // encoder, cross-KV, single-step, two-step, prefill, one-shot helper
+        cmdSlots.resize(6);
+        VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, cmdSlots.data()));
+        cmd = cmdSlots[0];
+        cmdOne = cmdSlots[5];
 
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VK_CHECK(vkCreateFence(dev, &fci, nullptr, &fence));
@@ -298,17 +347,19 @@ class VkCtx {
         vkFreeMemory(dev, st.mem, nullptr);
     }
 
+    void useCmd(int idx) { cmd = cmdSlots.at(size_t(idx)); }
+
     template <typename Fn>
     void oneShot(Fn&& fn) const {
-        vkResetCommandBuffer(cmd, 0);
+        vkResetCommandBuffer(cmdOne, 0);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
-        fn(cmd);
-        VK_CHECK(vkEndCommandBuffer(cmd));
+        VK_CHECK(vkBeginCommandBuffer(cmdOne, &bi));
+        fn(cmdOne);
+        VK_CHECK(vkEndCommandBuffer(cmdOne));
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
+        si.pCommandBuffers = &cmdOne;
         VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
         VK_CHECK(vkQueueWaitIdle(queue));
     }
@@ -417,8 +468,10 @@ class VkCtx {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb,
                              0, nullptr, 0, nullptr);
     }
+    // sync=false skips the trailing compute barrier so independent dispatches (same inputs, disjoint
+    // outputs) can overlap; caller must barrier() after the last one in the group.
     void dispatch(const char* spv, const std::vector<Bind>& binds, const void* pc, uint32_t pcSize, uint32_t gx,
-                  uint32_t gy, uint32_t gz) const {
+                  uint32_t gy, uint32_t gz, bool sync = true) const {
         auto* self = const_cast<VkCtx*>(this);
         if (profile) {
             if (qidx + 2 > 4000) throw std::runtime_error("profile query overflow");
@@ -429,11 +482,99 @@ class VkCtx {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &set, 0, nullptr);
         vkCmdPushConstants(cmd, pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pcSize, pc);
         vkCmdDispatch(cmd, gx, gy, gz);
-        barrier();
+        if (sync) barrier();
         if (profile) {
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, qidx + 1);
             self->profNames.push_back(spv);
             self->qidx += 2;
+        }
+    }
+    // --pipe-info helper: dumps VK_KHR_pipeline_executable_properties for one shader pipeline (AMD
+    // exposes whatever stats/ISA it wants here; empty list means timings-only tuning on this driver).
+    void dumpPipelineInfo(const std::string& spvName) {
+        if (!pipeInfoExt) {
+            std::printf("[pipe-info] %s: VK_KHR_pipeline_executable_properties not available\n", spvName.c_str());
+            return;
+        }
+        VkPipeline p = pipe(spvName);
+        VkPipelineInfoKHR pi{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
+        pi.pipeline = p;
+        uint32_t n = 0;
+        pfnExecProps(dev, &pi, &n, nullptr);
+        std::vector<VkPipelineExecutablePropertiesKHR> props(n);
+        for (auto& pr : props) pr.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
+        uint32_t got = n;
+        if (n) pfnExecProps(dev, &pi, &got, props.data());
+        std::printf("[pipe-info] %s: %u executable(s)\n", spvName.c_str(), got);
+        for (uint32_t i = 0; i < got; ++i) {
+            std::printf("  [%u] %s (%s) stages=0x%x subgroup=%u\n", i, props[i].name, props[i].description,
+                        unsigned(props[i].stages), props[i].subgroupSize);
+            VkPipelineExecutableInfoKHR ei{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+            ei.pipeline = p;
+            ei.executableIndex = i;
+            uint32_t sn = 0;
+            pfnExecStats(dev, &ei, &sn, nullptr);
+            std::vector<VkPipelineExecutableStatisticKHR> stats(sn);
+            for (auto& st : stats) st.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+            uint32_t sgot = sn;
+            if (sn && pfnExecStats(dev, &ei, &sgot, stats.data()) == VK_SUCCESS) {
+                for (uint32_t k = 0; k < sgot; ++k) {
+                    const auto& st = stats[k];
+                    const char* val = "?";
+                    char buf[64];
+                    if (st.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR) {
+                        std::snprintf(buf, sizeof(buf), "%s", st.value.b32 ? "true" : "false");
+                        val = buf;
+                    } else if (st.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR) {
+                        std::snprintf(buf, sizeof(buf), "%lld", (long long)st.value.i64);
+                        val = buf;
+                    } else if (st.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR) {
+                        std::snprintf(buf, sizeof(buf), "%llu", (unsigned long long)st.value.u64);
+                        val = buf;
+                    } else if (st.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR) {
+                        std::snprintf(buf, sizeof(buf), "%.6g", st.value.f64);
+                        val = buf;
+                    }
+                    std::printf("      stat %-28s = %-12s (%s)\n", st.name, val, st.description);
+                }
+            }
+            uint32_t rn = 0;
+            pfnExecReps(dev, &ei, &rn, nullptr);
+            if (rn) {
+                std::vector<VkPipelineExecutableInternalRepresentationKHR> reps(rn);
+                for (auto& rp : reps) {
+                    rp.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR;
+                    rp.pData = nullptr;
+                }
+                uint32_t rgot = rn;
+                if (pfnExecReps(dev, &ei, &rgot, reps.data()) == VK_SUCCESS) {
+                    std::vector<std::vector<char>> bufs;
+                    for (auto& rp : reps) {
+                        if (rp.isText && rp.dataSize > 0) {
+                            bufs.emplace_back(rp.dataSize + 1, 0);
+                            rp.pData = bufs.back().data();
+                        }
+                    }
+                    if (!bufs.empty() && pfnExecReps(dev, &ei, &rgot, reps.data()) != VK_SUCCESS) bufs.clear();
+                    size_t bi = 0;
+                    for (auto& rp : reps) {
+                        std::printf("      rep  %-28s text=%u size=%zu (%s)\n", rp.name, unsigned(rp.isText),
+                                    rp.dataSize, rp.description);
+                        if (rp.isText && rp.dataSize > 0 && bi < bufs.size()) {
+                            const std::string txt(bufs[bi].data(), std::min<size_t>(rp.dataSize, 600));
+                            size_t lines = 0;
+                            for (size_t p0 = 0; p0 < txt.size();) {
+                                size_t p1 = txt.find('\n', p0);
+                                if (p1 == std::string::npos) p1 = txt.size();
+                                std::printf("        %.180s\n", txt.substr(p0, p1 - p0).c_str());
+                                if (++lines >= 10) break;
+                                p0 = p1 + 1;
+                            }
+                        }
+                        if (rp.isText && rp.dataSize > 0) ++bi;
+                    }
+                }
+            }
         }
     }
     void copyBuf(const Buf& src, uint64_t srcOff, const Buf& dst, uint64_t dstOff, uint64_t bytes) const {

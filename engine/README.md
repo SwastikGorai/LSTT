@@ -11,8 +11,14 @@
 > bit-identical output), fused rmsnorm/swiglu + Q8 quantize shaders (quant passes 194 -> 49), and
 > `gemm_q8a` K-tile 64 + bank-conflict-free strided thread tile (encoder GEMMs 78 -> 61 ms).
 > encode+decode now: Recording_2 51 ms (stock 126), Recording 142 -> 235 ms (stock 576), i.e. the
-> 34.8 s clip is under the 250 ms target even with mel (~248 ms). the comments at the top of
-> `src/main.cpp` and the other sources explain each round in a bit more detail.
+> 34.8 s clip is under the 250 ms target even with mel (~248 ms). round 3 (m4/m5): release raw gguf
+> buffer (-503 MiB host) and skip unused raw decoder weights (-34 MiB vram), group independent
+> dispatches, Q8xQ8 cross-K/V path (6-7 -> ~2.3 ms), batched 6-row prompt prefill (~6 -> ~2 ms) and
+> a two-step decode graph (one submit per 2 tokens). encode+decode+crosskv warm now: Recording_2
+> 37.0 ms, Recording 228.4 ms (+mel 2.5/12.9 ms). `--timing-json` dumps full stage stats and
+> `--pipe-info` prints the driver's VGPR/ISA stats; `--single-step` keeps the old decode loop for
+> A/B. the comments at the top of `src/main.cpp` and the other sources explain each round in a bit
+> more detail.
 
 Standalone C++20 + raw Vulkan 1.3 port of `cohere-transcribe-2.0-nano` Q8_0: mel -> 3-stage conv
 subsampling -> 24 conformer encoder blocks -> enc->dec projection -> 4-layer GQA decoder (self-attn
@@ -75,3 +81,9 @@ engine\build\lstt_engine.exe --model models\cohere-nano\cohere-transcribe-2.0-na
   Encode+decode (warm): Recording_2 **51.1 ms** (stock 126.4), Recording_3 83.7 (216.6), Recording_4
   142.0 (307.4), Recording **235.4 ms** (576.3); mel 12.4 ms long / 2.0 ms short. Encoder parity
   48/48 tensors at tol 0.15, transcripts 12/12 byte-identical.
+- M4/M5 round 3 (`docs/12_m4_m5.md`): release GGUF buffer (-503 MiB host), drop unused raw decoder
+  weights (-34 MiB VRAM, arena 450.9 MiB), grouped barriers, Q8xQ8 cross-K/V (2.3 ms at T=436),
+  batched 6-row prefill (~2.1 ms) + two-step decode graph. Encode+crossKV+decode (warm):
+  Recording_2 **37.0 ms** (stock 126.4), Recording_3 68.5, Recording_4 127.2, Recording **228.4 ms**
+  (+mel 12.9 ms -> 241.3 ms); 12/12 transcripts + token IDs identical to `--single-step`, held-out
+  WER unchanged.
