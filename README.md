@@ -125,6 +125,18 @@ land in `results\model_baseline` (gitignored).
    `training\train_lora.py` and `training\merge_export.py` also run standalone in the same layout.
 4. Extract the downloaded zip into `data\runs\pilot\` locally for `personal-BF16.gguf` + reports.
 
+Or automate the Colab steps from code via the local `colab-mcp` server (upload
+`data\colab\lstt-colab-bundle.zip` to `/content/` once and keep the opened tab on T4):
+
+```powershell
+uv run python training\colab_auto.py --tag pilot
+```
+
+It opens the Colab browser connection, checks the bundle/GPU, runs baseline → LoRA →
+merge/convert → eval/compare → results zip, logs cell outputs under
+`data\runs\<tag>\colab_auto\`, and triggers the results download (`--dry-run` prints the cell
+plan without connecting; `--no-download` skips `files.download`).
+
 ## Development
 
 ```powershell
