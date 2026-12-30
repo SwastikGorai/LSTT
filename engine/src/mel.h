@@ -7,12 +7,15 @@
 // power -> double mel sum with float filterbank/power -> log(x + 2^-24),
 // per-feature normalize over the first n_frames-1 frames (Bessel variance, eps 1e-5), last frame zero.
 // Output layout: [128][n_frames] row-major (mel bin outer, time inner) = same as the reference dump.
+// m3 tuning: frames are independent so they get split across CPU threads (per-frame math untouched,
+// output is bit-identical to serial; mel went ~50 ms -> ~7 ms on the 34.8 s clip).
 #pragma once
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 struct MelFrontend {
@@ -126,32 +129,50 @@ struct MelFrontend {
         const int nn = n_frames - 1;
         out.resize(size_t(kNumMels) * n_frames);
         std::vector<float> logmel(size_t(kNumMels) * n_frames);
-        std::vector<float> power(kNFreq);
-        std::vector<double> frame(2 * kNFft);
 
-        for (int t = 0; t < n_frames; ++t) {
-            const size_t start = size_t(t) * kHop;
-            for (int k = 0; k < kNFft; ++k) {
-                frame[2 * k] = padded[start + k] * window[k];
-                frame[2 * k + 1] = 0.0;
-            }
-            fft_radix2(frame.data(), kNFft);
-            for (int k = 0; k < kNFreq; ++k) {
-                const double re = frame[2 * k], im = frame[2 * k + 1];
-                power[k] = float(re * re + im * im);
-            }
-            for (int m = 0; m < kNumMels; ++m) {
-                const float* row = fb.data() + size_t(m) * kNFreq;
-                double sum = 0.0;
-                int k = fb_lo[m];
-                const int hi = fb_hi[m];
-                for (; k < hi && k < kNFreq - 3; k += 4) {
-                    sum += double(row[k]) * double(power[k]) + double(row[k + 1]) * double(power[k + 1]) +
-                           double(row[k + 2]) * double(power[k + 2]) + double(row[k + 3]) * double(power[k + 3]);
+        unsigned hc = std::thread::hardware_concurrency();
+        const int nthreads = std::max(1, std::min(int(hc ? hc : 1u), n_frames));
+        auto run_frames = [&](int t0, int t1) {
+            std::vector<float> power(kNFreq);
+            std::vector<double> frame(2 * kNFft);
+            for (int t = t0; t < t1; ++t) {
+                const size_t start = size_t(t) * kHop;
+                for (int k = 0; k < kNFft; ++k) {
+                    frame[2 * k] = padded[start + k] * window[k];
+                    frame[2 * k + 1] = 0.0;
                 }
-                for (; k < hi; ++k) sum += double(row[k]) * double(power[k]);
-                logmel[size_t(m) * n_frames + t] = float(std::log(sum + double(kLogEps)));
+                fft_radix2(frame.data(), kNFft);
+                for (int k = 0; k < kNFreq; ++k) {
+                    const double re = frame[2 * k], im = frame[2 * k + 1];
+                    power[k] = float(re * re + im * im);
+                }
+                for (int m = 0; m < kNumMels; ++m) {
+                    const float* row = fb.data() + size_t(m) * kNFreq;
+                    double sum = 0.0;
+                    int k = fb_lo[m];
+                    const int hi = fb_hi[m];
+                    for (; k < hi && k < kNFreq - 3; k += 4) {
+                        sum += double(row[k]) * double(power[k]) + double(row[k + 1]) * double(power[k + 1]) +
+                               double(row[k + 2]) * double(power[k + 2]) + double(row[k + 3]) * double(power[k + 3]);
+                    }
+                    for (; k < hi; ++k) sum += double(row[k]) * double(power[k]);
+                    logmel[size_t(m) * n_frames + t] = float(std::log(sum + double(kLogEps)));
+                }
             }
+        };
+        // contiguous frame ranges per thread (avoids false sharing on neighbouring logmel columns)
+        if (nthreads <= 1) {
+            run_frames(0, n_frames);
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(size_t(nthreads - 1));
+            for (int th = 1; th < nthreads; ++th) {
+                const int t0 = int(int64_t(n_frames) * th / nthreads);
+                const int t1 = int(int64_t(n_frames) * (th + 1) / nthreads);
+                workers.emplace_back(run_frames, t0, t1);
+            }
+            run_frames(0, int(int64_t(n_frames) / nthreads));
+            for (auto& w : workers) w.join();
         }
 
         for (int m = 0; m < kNumMels; ++m) {

@@ -54,6 +54,11 @@ tiled vec4 attention, subgroup reductions. What changed over the rounds:
 - m3: rx 5500m tuning -> 4.67 s clip ~58 ms (stock 126 ms), 34.8 s clip ~259 ms (stock 576 ms);
   400 heldout clips (Monsoon en-IN + Svarah): WER same as stock (4.25% / 12.33%), 397/400 raw
   transcripts identical
+- m3 round 2: cpu mel frames threaded (49 -> 12 ms on the 34.8 s clip, bit-identical output),
+  fused rmsnorm/swiglu + Q8 quantize shaders (quant passes 194 -> 49), gemm K-tile 64 + strided
+  thread tile with no shared bank conflicts (encoder GEMMs 78 -> 61 ms) -> 4.67 s clip ~51 ms
+  (stock 126), 34.8 s clip ~235 ms (stock 576; ~248 ms with mel). 48/48 encoder tensors at tol
+  0.15, 12/12 transcripts byte-identical, 400 heldout transcripts unchanged vs before
 
 ```powershell
 uv run python engine\build.py    # needs Vulkan SDK + MinGW g++

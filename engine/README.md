@@ -6,9 +6,13 @@
 > once + mapped params/argmax buffers + packed qkv/gate-up, split-key cross attn, vec4 attention
 > tiles, subgroup reductions in gemv/rmsnorm, Q8xQ8 int8-dot encoder gemm with shared activation
 > quantisation. result: 4.67 s clip ~58 ms (target <=60 met, stock 126 ms), 34.8 s clip ~259 ms
-> (stock 576 ms, target <=250 is ~4% off). 400 heldout clips: WER same as stock (4.25% monsoon,
-> 12.33% svarah), 397/400 raw transcripts identical. the comments at the top of `src/main.cpp` and
-> the other sources explain each round in a bit more detail.
+> (stock 576 ms). 400 heldout clips: WER same as stock (4.25% monsoon, 12.33% svarah), 397/400 raw
+> transcripts identical. round 2 after that: CPU mel frames threaded (49 -> 12 ms on the long clip,
+> bit-identical output), fused rmsnorm/swiglu + Q8 quantize shaders (quant passes 194 -> 49), and
+> `gemm_q8a` K-tile 64 + bank-conflict-free strided thread tile (encoder GEMMs 78 -> 61 ms).
+> encode+decode now: Recording_2 51 ms (stock 126), Recording 142 -> 235 ms (stock 576), i.e. the
+> 34.8 s clip is under the 250 ms target even with mel (~248 ms). the comments at the top of
+> `src/main.cpp` and the other sources explain each round in a bit more detail.
 
 Standalone C++20 + raw Vulkan 1.3 port of `cohere-transcribe-2.0-nano` Q8_0: mel -> 3-stage conv
 subsampling -> 24 conformer encoder blocks -> enc->dec projection -> 4-layer GQA decoder (self-attn
@@ -61,7 +65,13 @@ engine\build\lstt_engine.exe --model models\cohere-nano\cohere-transcribe-2.0-na
   workgroup norm/RoPE. Speed (warm, encode+decode): Recording_2 **57.9-59.1 ms** (stock 126.4; target
   <=60 ms met), Recording_3 92-94 ms (stock 216.6), Recording_4 159-160 ms (stock 307.4),
   Recording (34.82 s) **258-261 ms** (stock 576.3; target <=250 ms ~4% over).
-  Transcript parity 12/12 byte-identical re-verified after all M3 changes. Encoder dump parity on the
-  deep-layer chaos envelope: 41/48 tensors within 0.15 with the new attention order (deep block 18/23
-  intermediates up to rel_l2 ~0.28; `--f32-gemm` fallback 48/48). Full 400-clip held-out WER
-  regression still pending.
+  Transcript parity 12/12 byte-identical re-verified after all M3 changes. Encoder dump parity on
+  Recording_2 vs `results/dump_r2`: 48/48 tensors within 0.15 (default int8 path and `--f32-gemm`
+  fallback both 48/48). Full 400-clip held-out WER regression: WER identical to stock on both
+  datasets (4.25% Monsoon, 12.33% Svarah), 397/400 raw transcripts identical
+  (`docs/10_wer_regression.md`).
+- M3 round 2 (`docs/11_encoder_round2.md`): threaded CPU mel (bit-identical), fused
+  `rmsnorm_q8`/`swiglu_q8` quantize shaders, `gemm_q8a` K-tile 64 + bank-conflict-free strided tile.
+  Encode+decode (warm): Recording_2 **51.1 ms** (stock 126.4), Recording_3 83.7 (216.6), Recording_4
+  142.0 (307.4), Recording **235.4 ms** (576.3); mel 12.4 ms long / 2.0 ms short. Encoder parity
+  48/48 tensors at tol 0.15, transcripts 12/12 byte-identical.

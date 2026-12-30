@@ -12,7 +12,17 @@
 //          in gemv/rmsnorm (the 64 wide subgroup + 1 barrier thing was a big win)
 //        - encoder linears now Q8xQ8 int8-dot (quant_q8 + gemm_q8a), quantize once per shared input;
 //          --f32-gemm keeps the old f32-activation path as fallback / for parity debugging
-//   measured: 4.67s clip ~58 ms (target <=60 ok), 34.8s clip ~259 ms (target <=250 is ~4% off); stock 126 / 576 ms.
+//   m3 round 2 (encoder + cpu mel, after the heldout wer check):
+//        - mel frontend frames run across cpu threads (per-frame f64 math untouched -> bit-identical
+//          output): 49 -> 12 ms on the 34.8s clip, 7.3 -> 2.0 ms on Recording_2
+//        - fused rmsnorm_q8 + swiglu_q8 shaders quantize straight into qA (f32 copy only written when
+//          dumping), quant passes 194 -> 49 per encode, ~7 ms saved
+//        - gemm_q8a: K-tile 32 -> 64 (half the barriers), strided 4x4 thread tile + 17-word shared
+//          padding so sB has no bank conflicts: encoder gemms 78 -> 61 ms
+//   measured now (encode+decode): Recording_2 51 ms (stock 126), Recording_3 84 (217),
+//   Recording_4 142 (307), Recording 235 (576). 34.8s clip is now under the 250 ms target even
+//   with mel (~248 ms). parity: 48/48 encoder tensors, 12/12 transcripts byte-identical.
+//   (earlier m3 numbers: 4.67s ~58 ms, 34.8s ~259 ms; stock 126 / 576 ms)
 //   400 heldout clips (monsoon + svarah): wer same as stock (4.25% / 12.33%), 397/400 raw transcripts identical.
 // flags: --decode runs the lm loop, --style clean|verbatim, --ref <dir> checks encoder tensors vs dumps,
 //        --profile prints per-op gpu ms, --runs N repeats encode, --device picks the vulkan device.
@@ -439,6 +449,7 @@ int main(int argc, char** argv) {
                 return;
             }
             // M3 path: quantize activations to Q8_0, then int8-dot GEMM (dotPacked4x8EXT)
+            if ((K & 63u) != 0) throw std::runtime_error("gemm_q8a needs K % 64 == 0");
             PC qp;
             qp.v[0] = M;
             qp.v[1] = K;
@@ -453,18 +464,13 @@ int main(int argc, char** argv) {
                          {Bind{&qA, 0, 0}, W(wname), Bind{&Cout, 0, 0}, bname.empty() ? W(wname) : W(bname)}, pc.v, 16,
                          divup(N, 64), divup(M, 64), 1);
         };
-        auto quant_act = [&](const Buf& A, uint32_t M, uint32_t K) {
-            PC qp;
-            qp.v[0] = M;
-            qp.v[1] = K;
-            ctx.dispatch("quant_q8", {Bind{&A, 0, 0}, Bind{&qA, 0, 0}}, qp.v, 8, divup(M * (K >> 5), 8), 1, 1);
-        };
         auto linear_q8_pre = [&](const Buf& A, const std::string& wname, const std::string& bname, const Buf& Cout,
                                  uint32_t M, uint32_t N, uint32_t K) {
             if (f32gemm) {
                 linear_q8_f32(A, wname, bname, Cout, M, N, K);
                 return;
             }
+            if ((K & 63u) != 0) throw std::runtime_error("gemm_q8a needs K % 64 == 0");
             PC pc;
             pc.v[0] = M;
             pc.v[1] = N;
@@ -495,6 +501,23 @@ int main(int argc, char** argv) {
             PC pc;
             pc.v[0] = count;
             ctx.dispatch("swiglu", {Bind{&G, 0, 0}, Bind{&U, 0, 0}, Bind{&Out, 0, 0}}, pc.v, 4, divup(count, 256), 1, 1);
+        };
+        // fused norm/swiglu + quantize straight into qA; f32 copy only written when dumping (refDir)
+        const uint32_t writeY = refDir.empty() ? 0u : 1u;
+        auto rmsnorm_q8 = [&](const Buf& X, const std::string& wname, const Buf& Y, uint32_t M, uint32_t C) {
+            PC pc;
+            pc.v[0] = M;
+            pc.v[1] = C;
+            pc.v[2] = fbits(EF);
+            pc.v[3] = writeY;
+            ctx.dispatch("rmsnorm_q8", {Bind{&X, 0, 0}, W(wname), Bind{&Y, 0, 0}, Bind{&qA, 0, 0}}, pc.v, 16, M, 1, 1);
+        };
+        auto swiglu_q8 = [&](const Buf& G, const Buf& U, const Buf& Out, uint32_t count) {
+            PC pc;
+            pc.v[0] = count;
+            pc.v[1] = writeY;
+            ctx.dispatch("swiglu_q8", {Bind{&G, 0, 0}, Bind{&U, 0, 0}, Bind{&Out, 0, 0}, Bind{&qA, 0, 0}}, pc.v, 8,
+                         divup(count, 256), 1, 1);
         };
         auto residual = [&](const Buf& X, const Buf& Y, uint32_t count, float scale) {
             PC pc;
@@ -577,21 +600,21 @@ int main(int argc, char** argv) {
             const std::string b = "enc.blocks." + std::to_string(il) + ".";
             DebugBlock* d = (!refDir.empty() && dbg.count(il)) ? &dbg[il] : nullptr;
             // FF1
-            rmsnorm(x, b + "norm_ff1.weight", h, T, D);
+            if (f32gemm) rmsnorm(x, b + "norm_ff1.weight", h, T, D);
+            else rmsnorm_q8(x, b + "norm_ff1.weight", h, T, D);
             if (d) do_copy(h, d->f1norm, szD);
-            if (!f32gemm) quant_act(h, T, D);
             linear_q8_pre(h, b + "ff1.gate_proj.weight", b + "ff1.gate_proj.bias", gate, T, FF, D);
             linear_q8_pre(h, b + "ff1.up_proj.weight", b + "ff1.up_proj.bias", up, T, FF, D);
-            swiglu(gate, up, sw, uint32_t(T) * FF);
+            if (f32gemm) swiglu(gate, up, sw, uint32_t(T) * FF);
+            else swiglu_q8(gate, up, sw, uint32_t(T) * FF);
             if (d) do_copy(sw, d->f1sw, szFF);
-            if (!f32gemm) quant_act(sw, T, FF);
             linear_q8_pre(sw, b + "ff1.down_proj.weight", b + "ff1.down_proj.bias", tmp, T, D, FF);
             if (d) do_copy(tmp, d->f1out, szD);
             residual(x, tmp, uint32_t(T) * D, 0.5f);
             // attention
-            rmsnorm(x, b + "norm_attn.weight", h, T, D);
+            if (f32gemm) rmsnorm(x, b + "norm_attn.weight", h, T, D);
+            else rmsnorm_q8(x, b + "norm_attn.weight", h, T, D);
             if (d) do_copy(h, d->anorm, szD);
-            if (!f32gemm) quant_act(h, T, D);
             linear_q8_pre(h, b + "attn.linear_q.weight", "", qin, T, D, D);
             linear_q8_pre(h, b + "attn.linear_k.weight", "", kin, T, D, D);
             linear_q8_pre(h, b + "attn.linear_v.weight", "", vin, T, D, D);
@@ -619,9 +642,9 @@ int main(int argc, char** argv) {
             if (d) do_copy(tmp, d->aout, szD);
             residual(x, tmp, uint32_t(T) * D, 1.0f);
             // conv module
-            rmsnorm(x, b + "norm_conv.weight", h, T, D);
+            if (f32gemm) rmsnorm(x, b + "norm_conv.weight", h, T, D);
+            else rmsnorm_q8(x, b + "norm_conv.weight", h, T, D);
             if (d) do_copy(h, d->cnorm, szD);
-            if (!f32gemm) quant_act(h, T, D);
             linear_q8_pre(h, b + "conv.pointwise1.weight", b + "conv.pointwise1.bias", c1, T, 2 * D, D);
             {
                 PC p;
@@ -643,23 +666,29 @@ int main(int argc, char** argv) {
             if (d) do_copy(tmp, d->cout, szD);
             residual(x, tmp, uint32_t(T) * D, 1.0f);
             // FF2
-            rmsnorm(x, b + "norm_ff2.weight", h, T, D);
+            if (f32gemm) rmsnorm(x, b + "norm_ff2.weight", h, T, D);
+            else rmsnorm_q8(x, b + "norm_ff2.weight", h, T, D);
             if (d) do_copy(h, d->f2norm, szD);
-            if (!f32gemm) quant_act(h, T, D);
             linear_q8_pre(h, b + "ff2.gate_proj.weight", b + "ff2.gate_proj.bias", gate, T, FF, D);
             linear_q8_pre(h, b + "ff2.up_proj.weight", b + "ff2.up_proj.bias", up, T, FF, D);
-            swiglu(gate, up, sw, uint32_t(T) * FF);
+            if (f32gemm) swiglu(gate, up, sw, uint32_t(T) * FF);
+            else swiglu_q8(gate, up, sw, uint32_t(T) * FF);
             if (d) do_copy(sw, d->f2sw, szFF);
-            if (!f32gemm) quant_act(sw, T, FF);
             linear_q8_pre(sw, b + "ff2.down_proj.weight", b + "ff2.down_proj.bias", tmp, T, D, FF);
             if (d) do_copy(tmp, d->f2out, szD);
             residual(x, tmp, uint32_t(T) * D, 0.5f);
             if (d) do_copy(x, d->out, szD);
         }
         // final norm + encoder->decoder projection
-        rmsnorm(x, "enc.final_norm.weight", fin, T, D);
-        do_copy(fin, dbgFinal, szD);
-        linear_q8(fin, "enc_dec_proj.weight", "", encDec, T, 1024, D);
+        if (f32gemm) {
+            rmsnorm(x, "enc.final_norm.weight", fin, T, D);
+            do_copy(fin, dbgFinal, szD);
+            linear_q8(fin, "enc_dec_proj.weight", "", encDec, T, 1024, D);
+        } else {
+            rmsnorm_q8(x, "enc.final_norm.weight", fin, T, D);
+            do_copy(fin, dbgFinal, szD);
+            linear_q8_pre(fin, "enc_dec_proj.weight", "", encDec, T, 1024, D);
+        }
         do_copy(encDec, dbgEncDec, sz(size_t(T) * 1024));
         ctx.endRecord();
 
