@@ -14,6 +14,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HF_REVISION = "f99c59783033a47d6258fc658ed64b6e5be9c2de"
+# Converter-only skip list: frontend buffers are recomputed by the converter, not read from safetensors.
+SKIP_EXACT = {"preprocessor.featurizer.fb", "preprocessor.featurizer.window"}
 EXTRA_HF_FILES = (
     "config.json",
     "generation_config.json",
@@ -145,13 +147,13 @@ def main(argv: list[str] | None = None) -> int:
     skipped: list[str] = []
     for key, tensor in model.state_dict().items():
         orig = hf_to_original_key(key)
-        if orig is None or orig.endswith("num_batches_tracked"):
+        if orig is None or orig.endswith("num_batches_tracked") or orig in SKIP_EXACT:
             skipped.append(key)
             continue
         if orig not in expected_keys:
             raise SystemExit(f"mapped tensor {key!r} -> {orig!r} not found in original checkpoint")
         mapped[orig] = tensor.detach().to("cpu").contiguous()
-    required = {k for k in expected_keys if not k.endswith("num_batches_tracked")}
+    required = {k for k in expected_keys if not k.endswith("num_batches_tracked") and k not in SKIP_EXACT}
     missing = sorted(required - set(mapped))
     if missing:
         raise SystemExit(f"merged checkpoint is missing {len(missing)} original tensors, e.g. {missing[:5]}")
