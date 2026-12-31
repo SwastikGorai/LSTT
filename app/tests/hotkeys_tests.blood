@@ -1,0 +1,70 @@
+namespace lstt.hotkeys
+
+test "parse and canonicalize" {
+    assert (parse_hotkey("Ctrl+Alt+Space") catch { BadHotkey { .. } => fail BadHotkey {} }).spec == "ctrl+alt+space"
+    assert (parse_hotkey("alt+ctrl+space") catch { BadHotkey { .. } => fail BadHotkey {} }).spec == "ctrl+alt+space"
+    assert (parse_hotkey("control+shift+f9") catch { BadHotkey { .. } => fail BadHotkey {} }).spec == "ctrl+shift+f9"
+    assert (parse_hotkey("f9") catch { BadHotkey { .. } => fail BadHotkey {} }).spec == "f9"
+    assert (parse_hotkey("ctrl_r") catch { BadHotkey { .. } => fail BadHotkey {} }).spec == "ctrl_r"
+    assert (parse_hotkey("mouse.x1") catch { BadHotkey { .. } => fail BadHotkey {} }).spec == "mouse.x1"
+    let hk = parse_hotkey("ctrl+alt+space") catch { BadHotkey { .. } => fail BadHotkey {} }
+    assert hk.kind is HotkeyKind.Keyboard && hk.mods == (MOD_CTRL | MOD_ALT) && hk.vk == 0x20u32
+    assert (parse_hotkey("f13") catch { BadHotkey { .. } => fail BadHotkey {} }).vk == 0x7Cu32
+    let mouse = parse_hotkey("mouse.x1") catch { BadHotkey { .. } => fail BadHotkey {} }
+    assert mouse.kind is HotkeyKind.Mouse && mouse.button == BUTTON_X1
+}
+
+fn parse_ok(spec: str) -> bool {
+    try {
+        let _ = parse_hotkey(spec)?
+        true
+    } catch {
+        BadHotkey { .. } => false,
+    }
+}
+
+test "parse rejects bad specs" {
+    for bad in ["", "ctrl", "ctrl+a+b", "nope", "mouse.left", "ctrl++a", "ctrl_r+space"] {
+        assert !parse_ok(bad)
+    }
+    assert parse_ok("Ctrl+R")
+    assert parse_ok("f24")
+    assert parse_ok("mouse.middle")
+}
+
+test "capture combo, single modifier, escape, unknown, mouse" {
+    let k = KeyCapture {}
+    assert key_capture_feed(mut k, 0xA2u32, true).done == false
+    assert key_capture_feed(mut k, 0xA4u32, true).done == false
+    let r = key_capture_feed(mut k, 0x20u32, true)
+    assert r.done && r.has_spec && r.spec == "ctrl+alt+space"
+
+    let k2 = KeyCapture {}
+    assert key_capture_feed(mut k2, 0xA2u32, true).done == false
+    let r2 = key_capture_feed(mut k2, 0xA2u32, false)
+    assert r2.done && r2.has_spec && r2.spec == "ctrl_l"
+
+    let k3 = KeyCapture {}
+    assert key_capture_feed(mut k3, 0xA2u32, true).done == false
+    let r3 = key_capture_feed(mut k3, 0x1Bu32, true)
+    assert r3.done && !r3.has_spec
+
+    let k4 = KeyCapture {}
+    assert key_capture_feed(mut k4, 0xFFu32, true).done == false
+    let r4 = key_capture_feed(mut k4, 0x78u32, true)
+    assert r4.done && r4.has_spec && r4.spec == "f9"
+
+    let m = MouseCapture {}
+    let rm = mouse_capture_feed(mut m, BUTTON_X2, true)
+    assert rm.done && rm.has_spec && rm.spec == "mouse.x2"
+}
+
+test "hook config reflects kind, mode and single modifier" {
+    let hk = parse_hotkey("ctrl_r") catch { BadHotkey { .. } => fail BadHotkey {} }
+    let hc = hook_config(hk, "toggle")
+    assert hc.kind == 0 && hc.toggle == 1 && hc.vk == 0xA3u32 && hc.mods == 0u32 && hc.main_is_modifier == 1
+    let mhk = parse_hotkey("mouse.x1") catch { BadHotkey { .. } => fail BadHotkey {} }
+    let mc = hook_config(mhk, "hold")
+    assert mc.kind == 1 && mc.toggle == 0 && mc.button == BUTTON_X1
+    assert format_combo(MOD_WIN | MOD_SHIFT | MOD_ALT | MOD_CTRL, "space") == "ctrl+alt+shift+win+space"
+}

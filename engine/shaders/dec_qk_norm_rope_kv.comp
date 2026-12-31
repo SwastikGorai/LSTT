@@ -1,0 +1,55 @@
+#version 450
+// Fused decoder self-attention prep for one token/row: per-head RMSNorm + NEOX RoPE for Q, and
+// RMSNorm + RoPE + KV-cache append for K/V. One workgroup (128 = hd) per head; workgroups
+// 0..H-1 are Q heads, H..H+Hkv-1 are KV heads (write K/V straight into the cache at params[1]).
+// QKV layout inside the bound window: q [H*hd], k [Hkv*hd], v [Hkv*hd].
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer QKV { float qkv[]; };
+layout(std430, binding = 1) readonly buffer QNorm { float qnorm[]; };
+layout(std430, binding = 2) readonly buffer KNorm { float knorm[]; };
+layout(std430, binding = 3) readonly buffer Rope { float rope[]; };
+layout(std430, binding = 4) readonly buffer Params { int params[]; };
+layout(std430, binding = 5) writeonly buffer QOut { float qout[]; };
+layout(std430, binding = 6) writeonly buffer KCache { float kc[]; };
+layout(std430, binding = 7) writeonly buffer VCache { float vc[]; };
+layout(push_constant, std430) uniform PC { uint H; uint Hkv; uint hd; uint cap; uint eps_bits; uint nmax; };
+
+shared float red[8];
+
+void main() {
+    const uint wg = gl_WorkGroupID.x;
+    const uint d = gl_LocalInvocationID.x;
+    const bool is_q = wg < H;
+    const uint base = is_q ? wg * hd : (H * hd + (wg - H) * hd);
+    const uint pos = uint(params[1]);
+    const float eps = uintBitsToFloat(eps_bits);
+    const float xv = qkv[base + d];
+
+    float sq = subgroupAdd(xv * xv);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = sq;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) tot += red[i];
+    const float inv = inversesqrt(tot / float(hd) + eps);
+
+    const float nrm_d = is_q ? qnorm[d] : knorm[d];
+    const uint halfd = hd >> 1;
+    const uint pd = (d < halfd) ? d + halfd : d - halfd;
+    const float nrm_pd = is_q ? qnorm[pd] : knorm[pd];
+    const float v = xv * inv * nrm_d;
+    const float pv = qkv[base + pd] * inv * nrm_pd;
+    const float cv = rope[pos * hd + d];
+    const float sv = rope[nmax * hd + pos * hd + d];
+    const float o = (d < halfd) ? (v * cv - pv * sv) : (v * cv + pv * sv);
+
+    if (is_q) {
+        qout[wg * hd + d] = o;
+    } else {
+        const uint kvh = wg - H;
+        const uint cidx = (kvh * cap + pos) * hd + d;
+        kc[cidx] = o;
+        vc[cidx] = qkv[H * hd + Hkv * hd + kvh * hd + d];
+    }
+}

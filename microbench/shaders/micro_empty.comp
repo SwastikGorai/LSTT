@@ -1,0 +1,11 @@
+#version 450
+// Empty compute probe for dispatch/submit latency (never writes under normal dispatch sizes).
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer In { float in_a[]; };
+layout(std430, binding = 1) writeonly buffer Out { float o[]; };
+layout(push_constant) uniform PC { uint iters; };
+
+void main() {
+    if (gl_GlobalInvocationID.x == 0xFFFFFFFFu) o[0] = in_a[0];
+}

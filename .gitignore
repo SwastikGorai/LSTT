@@ -1,0 +1,28 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Lint cache
+.ruff_cache/
+
+# Private voice data, models, prebuilt binaries, raw results
+/recordings
+/models
+/results
+/data
+/transcribe-native-windows-x86_64-cpu-vulkan
+
+# Blood build artifacts / store
+.blood/
+*.pdb
+*.obj
+*.lib
+*.exp
+*.ilk

@@ -1,0 +1,229 @@
+namespace lstt.textutil
+
+pub const SAMPLE_RATE: u64 = 16000
+
+fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+/// Splits on runs of ASCII whitespace, returning owned tokens.
+pub fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        if is_ws(bytes[i]) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < n && !is_ws(bytes[i]) { i += 1 }
+        let tok = std.text.from_utf8_slice(bytes[start..i]) catch {
+            std.Malformed { .. } => "",
+        }
+        if !tok.is_empty() { out.push(tok) }
+    }
+    out
+}
+
+fn norm_word(tok: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in tok.chars() {
+        let u: u32 = c
+        if (u >= 65u32 && u <= 90u32) {
+            out.push_byte((u + 32u32).to_u8())
+        } else if ((u >= 97u32 && u <= 122u32) || (u >= 48u32 && u <= 57u32) || u == 95u32 || u == 39u32 || u >= 128u32) {
+            out.push_byte(u.to_u8())
+        }
+    }
+    let raw = out.to_str() catch {
+        std.Malformed { .. } => "",
+    }
+    trim_apostrophes(raw)
+}
+
+fn trim_apostrophes(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let a: u64 = 0
+    let b: u64 = n
+    while a < b && bytes[a] == 39u8 { a += 1 }
+    while b > a && bytes[b - 1u64] == 39u8 { b -= 1 }
+    std.text.from_utf8_slice(bytes[a..b]) catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+pub fn frame_rms_dbfs(pcm: [i16], sample_rate: u64, frame_ms: f64) -> f64 {
+    let n = pcm.len()
+    if n == 0 { return std.f64.NEG_INFINITY }
+    let frame_len_i = ((sample_rate.to_f64() * frame_ms) / 1000.0).floor().to_i64()
+    let frame_len: u64 = if frame_len_i < 1 { 1 } else { frame_len_i.to_u64() }
+    let frames = n / frame_len
+    let best = 0.0
+    if frames > 0 {
+        let f: u64 = 0
+        while f < frames {
+            let base = f * frame_len
+            let sum = 0.0
+            let j: u64 = 0
+            while j < frame_len {
+                let v = pcm[base + j].to_f64() / 32768.0
+                sum += v * v
+                j += 1
+            }
+            let rms = std.f64.sqrt(sum / frame_len.to_f64())
+            if rms > best { best = rms }
+            f += 1
+        }
+    } else {
+        let sum = 0.0
+        let j: u64 = 0
+        while j < n {
+            let v = pcm[j].to_f64() / 32768.0
+            sum += v * v
+            j += 1
+        }
+        best = std.f64.sqrt(sum / n.to_f64())
+    }
+    let floor = if best > 1e-10 { best } else { 1e-10 }
+    20.0 * std.f64.log10(floor)
+}
+
+@derive(Eq) pub struct GateDecision {
+    pub ok: bool
+    pub reason: str
+}
+
+pub fn gate_decision(
+    pcm: [i16], enabled: bool, threshold_dbfs: f64,
+    min_seconds: f64, sample_rate: u64,
+) -> GateDecision {
+    let n = pcm.len()
+    if n == 0 { return GateDecision { ok: false, reason: "empty" } }
+    if n.to_f64() / sample_rate.to_f64() < min_seconds { return GateDecision { ok: false, reason: "too_short" } }
+    if enabled && frame_rms_dbfs(pcm, sample_rate, 20.0) < threshold_dbfs { return GateDecision { ok: false, reason: "silent" } }
+    GateDecision { ok: true, reason: "ok" }
+}
+
+pub fn split_paragraphs(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let words = split_ws(line)
+        if words.is_empty() { continue }
+        let joined = std.text.join(words, " ")
+        out.push(joined)
+    }
+    out
+}
+
+priv fn tokens_eq(norm: [str], a: u64, b: u64, plen: u64) -> bool {
+    let i: u64 = 0
+    while i < plen {
+        if !(norm[a + i] == norm[b + i]) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Collapses a phrase repeated at least `min_repeats` times in a row to one occurrence.
+pub fn strip_repetition_loop(text: str, min_repeats: u64, max_phrase: u64) -> str {
+    if text.is_empty() || min_repeats < 2 { return text.clone() }
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let norm: Vec<str> = []
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ws(bytes[i]) { i += 1 }
+        if i >= n { break }
+        let s = i
+        while i < n && !is_ws(bytes[i]) { i += 1 }
+        let tok = std.text.from_utf8_slice(bytes[s..i]) catch {
+            std.Malformed { .. } => "",
+        }
+        starts.push(s)
+        ends.push(i)
+        norm.push(norm_word(tok))
+    }
+    let total = norm.len()
+    let start: u64 = 0
+    while start < total {
+        let plen: u64 = 1
+        while plen <= max_phrase {
+            if start + plen * min_repeats > total { break }
+            let any_empty = false
+            let pi: u64 = 0
+            while pi < plen {
+                if norm[start + pi].is_empty() { any_empty = true }
+                pi += 1
+            }
+            if !any_empty {
+                let count: u64 = 1
+                loop {
+                    let j = start + count * plen
+                    if j + plen <= total && tokens_eq(norm, start, j, plen) {
+                        count += 1
+                    } else {
+                        break
+                    }
+                }
+                if count >= min_repeats {
+                    let keep_end = ends[start + plen - 1u64]
+                    let suffix_idx = start + count * plen
+                    let head = std.text.from_utf8_slice(bytes[0..keep_end]) catch {
+                        std.Malformed { .. } => "",
+                    }
+                    if suffix_idx < total {
+                        let suffix_start = starts[suffix_idx]
+                        let rest = std.text.from_utf8_slice(bytes[suffix_start..n]) catch {
+                            std.Malformed { .. } => "",
+                        }
+                        return "${head} ${rest}"
+                    }
+                    let tail_start = ends[total - 1u64]
+                    let tail = std.text.from_utf8_slice(bytes[tail_start..n]) catch {
+                        std.Malformed { .. } => "",
+                    }
+                    if tail.trim().is_empty() { return head }
+                    return "${head}${tail}"
+                }
+            }
+            plen += 1
+        }
+        start += 1
+    }
+    text.clone()
+}
+
+@derive(Copy, Eq) pub struct PcmSettings {
+    pub enabled: bool = true
+    pub threshold_dbfs: f64 = -60.0
+    pub min_seconds: f64 = 0.25
+}
+
+/// 16 kHz mono 16-bit PCM WAV bytes.
+pub fn pcm16_wav_bytes(samples: [i16], sample_rate: u64) -> Vec<u8> {
+    let data_bytes = samples.len() * 2u64
+    let b = std.bytes.Bytes.with_capacity(44u64 + data_bytes)
+    b.push_str("RIFF")
+    b.push_u32_le((36u64 + data_bytes).to_u32())
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(sample_rate.to_u32())
+    b.push_u32_le((sample_rate * 2u64).to_u32())
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    b.push_str("data")
+    b.push_u32_le(data_bytes.to_u32())
+    for s in samples {
+        let u = s.to_i32().cast_unsigned().to_u16()
+        b.push_u16_le(u)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}

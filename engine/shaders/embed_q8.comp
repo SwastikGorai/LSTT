@@ -1,0 +1,24 @@
+#version 450
+// Token embedding lookup from dynamic params buffer: x[j] = dequant(W[token, j]).
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+struct block_q8_0 {
+    float16_t d;
+    int8_t qs[32];
+};
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer W { block_q8_0 w[]; };
+layout(std430, binding = 1) writeonly buffer X { float x[]; };
+layout(std430, binding = 2) readonly buffer Params { int params[]; };
+layout(push_constant, std430) uniform PC { uint D; };
+
+void main() {
+    const uint j = gl_GlobalInvocationID.x;
+    if (j >= D) return;
+    const uint token = uint(params[0]);
+    const block_q8_0 blk = w[token * (D >> 5) + (j >> 5)];
+    x[j] = float(blk.d) * float(blk.qs[j & 31u]);
+}

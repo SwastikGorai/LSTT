@@ -1,0 +1,27 @@
+#version 450
+// LDS (workgroup shared memory) read+write throughput probe.
+// Each thread per iter: vec4 read (16 B) + vec4 write (16 B) to rotating slots.
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer In { float in_a[]; };
+layout(std430, binding = 1) writeonly buffer Out { float o[]; };
+layout(push_constant) uniform PC { uint iters; };
+
+shared vec4 sv[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint gid = gl_GlobalInvocationID.x;
+    sv[tid] = vec4(float(tid) + in_a[tid & 255u], 1.0, 2.0, 3.0);
+    barrier();
+    float acc = 0.0;
+    uint idx = tid;
+    for (uint i = 0; i < iters; ++i) {
+        idx = (idx + 37u) & 255u;
+        const vec4 v = sv[idx];
+        acc += v.x;
+        sv[(idx + 128u) & 255u] = vec4(v.y, v.z, v.w, v.x + 1.0);
+    }
+    barrier();
+    o[gid] = acc + sv[tid].x;
+}

@@ -1,0 +1,33 @@
+#version 450
+// y[m,j] = x[m,j] * rsqrt(mean(x^2) + eps) * w[j]. One workgroup (256 threads) per row; subgroup reduce.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant, std430) uniform PC { uint M; uint C; uint eps_bits; };
+
+shared float red[8];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (row >= M) return;
+    const uint tid = gl_LocalInvocationID.x;
+    float sum = 0.0;
+    for (uint j = tid; j < C; j += 256u) {
+        const float v = x[row * C + j];
+        sum += v * v;
+    }
+    const float s = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = s;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) tot += red[i];
+    const float eps = uintBitsToFloat(eps_bits);
+    const float inv = inversesqrt(tot / float(C) + eps);
+    for (uint j = tid; j < C; j += 256u) {
+        y[row * C + j] = x[row * C + j] * inv * w[j];
+    }
+}

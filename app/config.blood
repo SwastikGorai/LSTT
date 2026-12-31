@@ -1,0 +1,201 @@
+namespace lstt.config
+
+pub const DEFAULT_MODEL_NAME: str = "cohere-transcribe-2.0-nano-Q8_0.gguf"
+pub const LEGACY_MODEL_REL: str = "models/cohere-nano/cohere-transcribe-2.0-nano-Q8_0.gguf"
+pub const MODES: [str; 2] = ["hold", "toggle"]
+pub const STYLES: [str; 2] = ["verbatim", "clean"]
+pub const INSERT_MODES: [str; 2] = ["paste", "type"]
+
+@derive(std.Json, Eq) pub struct Config {
+    pub hotkey: str = "ctrl+alt+space"
+    pub mode: str = "hold"
+    pub style: str = "verbatim"
+    pub insert_mode: str = "paste"
+    pub restore_clipboard: bool = true
+    pub mic: str = ""
+    pub energy_gate: bool = true
+    pub gate_dbfs: f64 = -60.0
+    pub model_path: str = ""
+    pub stream_preview: bool = false
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LSTT_CONFIG_DIR") is .Some(v) {
+        if !v.is_empty() { return v.clone() }
+    }
+    let base = std.sys.Env.var("APPDATA") ?? "${std.sys.Env.var("USERPROFILE") ?? "."}/AppData/Roaming"
+    std.path.join(base, "lstt")
+}
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    std.path.join(config_dir(), "config.json")
+}
+
+pub fn models_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LSTT_MODELS_DIR") is .Some(v) {
+        if !v.is_empty() { return v.clone() }
+    }
+    let base = std.sys.Env.var("LOCALAPPDATA") ?? "${std.sys.Env.var("USERPROFILE") ?? "."}/AppData/Local"
+    std.path.join(base, "lstt/models")
+}
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn exe_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    if args.len() == 0 { return "" }
+    let exe = std.sys.Fs.resolve(args[0]) catch {
+        std.sys.IoError { .. } => args[0].clone(),
+    }
+    std.path.parent(exe) catch {
+        std.NotFound { .. } => "",
+    }
+}
+
+pub fn app_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("LSTT_ROOT") is .Some(v) {
+        if !v.trim().is_empty() { return v.trim().clone() }
+    }
+    let dir = exe_dir()
+    if !dir.is_empty() && path_exists(std.path.join(dir, "engine/lstt_engine.exe")) {
+        return dir
+    }
+    "."
+}
+
+pub fn is_packaged() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = exe_dir()
+    !dir.is_empty() && path_exists(std.path.join(dir, "engine/lstt_engine.exe"))
+}
+
+pub fn training_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("LSTT_TRAINING_DIR") is .Some(v) {
+        if !v.is_empty() { return v.clone() }
+    }
+    if !is_packaged() {
+        return std.path.join(app_root(), "data")
+    }
+    let base = std.sys.Env.var("LOCALAPPDATA") ?? "${std.sys.Env.var("USERPROFILE") ?? "."}/AppData/Local"
+    std.path.join(base, "lstt/training")
+}
+
+pub fn default_model_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if !is_packaged() {
+        let repo = std.path.join(app_root(), "models/cohere-nano/${DEFAULT_MODEL_NAME}")
+        if path_exists(repo) { return repo }
+    }
+    std.path.join(models_dir(), DEFAULT_MODEL_NAME)
+}
+
+fn is_abs_path(p: str) -> bool {
+    if p.starts_with("/") || p.starts_with("\\") { return true }
+    if p.len() >= 2 {
+        let c = p.byte(1)
+        if c == 58u8 && ((p.byte(0) >= 65u8 && p.byte(0) <= 90u8) || (p.byte(0) >= 97u8 && p.byte(0) <= 122u8)) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn resolve_model_path(cfg: Config) -> str needs { std.sys.Env, std.sys.Fs } {
+    if cfg.model_path.is_empty() { return default_model_path() }
+    if is_abs_path(cfg.model_path) { return cfg.model_path.clone() }
+    std.path.join(app_root(), cfg.model_path)
+}
+
+// ---------------------------------------------------------------- parsing
+
+priv fn cursor_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        c.opt_str(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn cursor_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try {
+        c.opt_bool(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn cursor_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    try {
+        c.opt_f64(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn config_from_dict(data: str) -> Config {
+    let d = Config {}
+    let bytes = std.bytes.of_str(data)
+    let c = std.json.Cursor.new(bytes)
+    try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => return d,
+    }
+    if cursor_str(c, "hotkey") is .Some(raw) {
+        let hk: Option<lstt.hotkeys.Hotkey> = try { .Some(lstt.hotkeys.parse_hotkey(raw)?) } catch {
+            lstt.hotkeys.BadHotkey { .. } => .None,
+        }
+        if hk is .Some(h) { d.hotkey = h.spec.clone() }
+    }
+    if cursor_str(c, "mode") is .Some(raw) {
+        let v = std.text.ascii_lower_str(raw.trim())
+        if v == "hold" || v == "toggle" { d.mode = v }
+    }
+    if cursor_str(c, "style") is .Some(raw) {
+        let v = std.text.ascii_lower_str(raw.trim())
+        if v == "verbatim" || v == "clean" { d.style = v }
+    }
+    if cursor_str(c, "insert_mode") is .Some(raw) {
+        let v = std.text.ascii_lower_str(raw.trim())
+        if v == "paste" || v == "type" { d.insert_mode = v }
+    }
+    if cursor_bool(c, "restore_clipboard") is .Some(v) { d.restore_clipboard = v }
+    if cursor_bool(c, "energy_gate") is .Some(v) { d.energy_gate = v }
+    if cursor_bool(c, "stream_preview") is .Some(v) { d.stream_preview = v }
+    if cursor_str(c, "mic") is .Some(v) { d.mic = v }
+    if cursor_f64(c, "gate_dbfs") is .Some(f) {
+        if f >= -120.0 && f <= 0.0 { d.gate_dbfs = f }
+    }
+    if cursor_str(c, "model_path") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            let norm = trimmed.replace("\\", "/")
+            if norm != LEGACY_MODEL_REL { d.model_path = trimmed.clone() }
+        }
+    }
+    d
+}
+
+pub fn load_config(path: str) -> Config needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return Config {},
+        std.Malformed { .. } => return Config {},
+    }
+    config_from_dict(text)
+}
+
+pub fn save_config(cfg: Config, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) catch {
+        std.NotFound { .. } => "",
+    }
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let raw = std.json.encode(cfg)
+    let pretty = std.json.format_pretty(raw) catch {
+        std.json.Bad { .. } => std.json.encode(cfg),
+    }
+    std.sys.Fs.write_atomic(path, "${pretty}\n")?
+}

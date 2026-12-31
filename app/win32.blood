@@ -1,0 +1,799 @@
+namespace lstt.win32
+
+pub const INJECT_MAGIC: u64 = 1280529492
+pub const VK_ESCAPE: u32 = 27
+
+pub const CF_TEXT: u32 = 1
+pub const CF_OEMTEXT: u32 = 7
+pub const CF_UNICODETEXT: u32 = 13
+pub const CF_LOCALE: u32 = 16
+
+const GMEM_MOVEABLE: u32 = 2
+const CP_UTF8: u32 = 65001
+const INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFF
+
+// ---------------------------------------------------------------- ABI structs
+
+@derive(Copy) @repr(C) pub struct InputKeyboard {
+    pub typ: u32,
+    pub pad1: u32,
+    pub w_vk: u16,
+    pub w_scan: u16,
+    pub dw_flags: u32,
+    pub time: u32,
+    pub dw_extra_info: u64,
+    pub pad3: u64,
+}
+
+@derive(Copy) @repr(C) pub struct KbdLlHookStruct {
+    pub vk_code: u32,
+    pub scan_code: u32,
+    pub flags: u32,
+    pub time: u32,
+    pub dw_extra_info: u64,
+}
+
+@derive(Copy) @repr(C) pub struct MsLlHookStruct {
+    pub pt_x: i32,
+    pub pt_y: i32,
+    pub mouse_data: u32,
+    pub flags: u32,
+    pub time: u32,
+    pub pad1: u32,
+    pub dw_extra_info: u64,
+}
+
+@derive(Copy) @repr(C) pub struct Msg {
+    pub hwnd: u64 = 0,
+    pub message: u32 = 0,
+    pub pad0: u32 = 0,
+    pub wparam: u64 = 0,
+    pub lparam: i64 = 0,
+    pub time: u32 = 0,
+    pub pt_x: i32 = 0,
+    pub pt_y: i32 = 0,
+}
+
+@derive(Copy) @repr(C) pub struct FileAttrData {
+    pub attrs: u32 = 0,
+    pub creation_lo: u32 = 0,
+    pub creation_hi: u32 = 0,
+    pub access_lo: u32 = 0,
+    pub access_hi: u32 = 0,
+    pub write_lo: u32 = 0,
+    pub write_hi: u32 = 0,
+    pub size_hi: u32 = 0,
+    pub size_lo: u32 = 0,
+}
+
+@derive(Copy) @repr(C) pub struct StartupInfo {
+    pub cb: u32 = 0,
+    pub reserved: u64 = 0,
+    pub desktop: u64 = 0,
+    pub title: u64 = 0,
+    pub x: u32 = 0,
+    pub y: u32 = 0,
+    pub x_size: u32 = 0,
+    pub y_size: u32 = 0,
+    pub x_count_chars: u32 = 0,
+    pub y_count_chars: u32 = 0,
+    pub fill_attribute: u32 = 0,
+    pub flags: u32 = 0,
+    pub show_window: u16 = 0,
+    pub reserved2: u16 = 0,
+    pub reserved_ptr: u64 = 0,
+    pub std_input: u64 = 0,
+    pub std_output: u64 = 0,
+    pub std_error: u64 = 0,
+}
+
+@derive(Copy) @repr(C) pub struct ProcessInfo {
+    pub process: u64 = 0,
+    pub thread: u64 = 0,
+    pub process_id: u32 = 0,
+    pub thread_id: u32 = 0,
+}
+
+@derive(Copy) @repr(C) pub struct WaveFormatEx {
+    pub format_tag: u16,
+    pub channels: u16,
+    pub samples_per_sec: u32,
+    pub avg_bytes_per_sec: u32,
+    pub block_align: u16,
+    pub bits_per_sample: u16,
+    pub cb_size: u16,
+}
+
+@derive(Copy) @repr(C) pub struct WaveHdr {
+    pub lp_data: u64,
+    pub buffer_length: u32,
+    pub bytes_recorded: u32,
+    pub user: u64,
+    pub flags: u32,
+    pub loops: u32,
+    pub next: u64,
+    pub reserved: u64,
+}
+
+@derive(Copy) @repr(C) pub struct WaveInCapsW {
+    pub pname: [u16; 32],
+    pub mid: u16,
+    pub pid: u16,
+    pub driver_version: u32,
+    pub formats: u32,
+    pub channels: u16,
+    pub reserved: u16,
+}
+
+pub shareable extern service Win32 {
+    // clipboard / global memory
+    fn open_clipboard(hwnd: u64) -> i32 = "OpenClipboard"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn empty_clipboard() -> i32 = "EmptyClipboard"
+    fn get_clipboard_data(fmt: u32) -> Option<std.ffi.MutPtr<u8>> = "GetClipboardData"
+    fn set_clipboard_data(fmt: u32, h: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "SetClipboardData"
+    fn is_clipboard_format_available(fmt: u32) -> i32 = "IsClipboardFormatAvailable"
+    fn enum_clipboard_formats(fmt: u32) -> u32 = "EnumClipboardFormats"
+    fn count_clipboard_formats() -> i32 = "CountClipboardFormats"
+    fn global_alloc(flags: u32, bytes: u64) -> Option<std.ffi.MutPtr<u8>> = "GlobalAlloc"
+    fn global_lock(h: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "GlobalLock"
+    fn global_unlock(h: std.ffi.MutPtr<u8>) -> i32 = "GlobalUnlock"
+    fn global_free(h: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "GlobalFree"
+    fn rtl_copy_to_raw(dest: std.ffi.MutPtr<u8>, @ptr src: [u8], n: u64) = "RtlMoveMemory"
+    fn rtl_copy_u16_to_raw(dest: std.ffi.MutPtr<u8>, @ptr src: [u16], n: u64) = "RtlMoveMemory"
+    fn rtl_copy_from_raw(@ptr mut dest: [u8], src: std.ffi.MutPtr<u8>, n: u64) = "RtlMoveMemory"
+    fn rtl_copy_from_raw_i16(@ptr mut dest: [i16], src: std.ffi.MutPtr<u8>, n: u64) = "RtlMoveMemory"
+    fn lstrlen_w(s: std.ffi.MutPtr<u8>) -> i32 = "lstrlenW"
+    fn multi_byte_to_wide_char(cp: u32, flags: u32, @ptr src: [u8], src_len: i32, @ptr mut dest: [u16], dest_cap: i32) -> i32 = "MultiByteToWideChar"
+    fn wide_char_to_multi_byte(cp: u32, flags: u32, src: std.ffi.MutPtr<u8>, src_len: i32, @ptr mut dest: [u8], dest_cap: i32, def_char: u64, used_default: u64) -> i32 = "WideCharToMultiByte"
+    fn wide_chars_to_utf8(cp: u32, flags: u32, @ptr src: [u16], src_len: i32, @ptr mut dest: [u8], dest_cap: i32, def_char: u64, used_default: u64) -> i32 = "WideCharToMultiByte"
+    // input / windows
+    fn send_input(count: u32, @ptr inputs: [InputKeyboard], cb_size: i32) -> u32 = "SendInput"
+    fn sleep_ms(ms: u32) = "Sleep"
+    fn get_foreground_window() -> u64 = "GetForegroundWindow"
+    fn set_foreground_window(hwnd: u64) -> i32 = "SetForegroundWindow"
+    fn is_window(hwnd: u64) -> i32 = "IsWindow"
+    fn get_class_name_w(hwnd: u64, @ptr mut buf: [u16], cap: i32) -> i32 = "GetClassNameW"
+    fn message_box_w(hwnd: u64, @ptr text: [u16], @ptr caption: [u16], typ: u32) -> i32 = "MessageBoxW"
+    fn create_window_ex_w(ex_style: u32, @ptr cls: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow"
+    fn find_window_w(@ptr cls: [u16], @ptr title: [u16]) -> u64 = "FindWindowW"
+    fn set_prop_w(hwnd: u64, @ptr name: [u16], data: u64) -> i32 = "SetPropW"
+    fn get_prop_w(hwnd: u64, @ptr name: [u16]) -> u64 = "GetPropW"
+    fn set_windows_hook_ex_w(id_hook: i32, lpfn: Option<std.ffi.CFn<fn(i32, u64, i64) -> i64>>, hmod: u64, thread_id: u32) -> u64 = "SetWindowsHookExW"
+    fn unhook_windows_hook_ex(hhk: u64) -> i32 = "UnhookWindowsHookEx"
+    fn call_next_hook_ex(hhk: u64, code: i32, wparam: u64, lparam: i64) -> i64 = "CallNextHookEx"
+    fn get_message_w(mut msg: Msg, hwnd: u64, min: u32, max: u32) -> i32 = "GetMessageW"
+    fn translate_message(msg: Msg) -> i32 = "TranslateMessage"
+    fn dispatch_message_w(msg: Msg) -> i64 = "DispatchMessageW"
+    fn post_thread_message_w(thread_id: u32, msg: u32, wparam: u64, lparam: i64) -> i32 = "PostThreadMessageW"
+    fn get_current_thread_id() -> u32 = "GetCurrentThreadId"
+    fn get_module_handle_w(name: u64) -> u64 = "GetModuleHandleW"
+    // kernel / process / files
+    fn create_mutex_w(attrs: u64, initial: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
+    fn close_handle(h: u64) -> i32 = "CloseHandle"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn create_file_w(@ptr name: [u16], access: u32, share: u32, sec: u64, disp: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn read_file(h: u64, @ptr mut buf: [u8], n: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn get_file_attributes_ex_w(@ptr name: [u16], level: u32, mut data: FileAttrData) -> i32 = "GetFileAttributesExW"
+    fn move_file_ex_w(@ptr existing: [u16], @ptr new_name: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn get_file_attributes_w(@ptr name: [u16]) -> u32 = "GetFileAttributesW"
+    fn get_system_directory_w(@ptr mut buf: [u16], cap: u32) -> u32 = "GetSystemDirectoryW"
+    fn create_process_w(app: u64, @ptr mut cmdline: [u16], proc_attr: u64, thread_attr: u64, inherit: i32, flags: u32, env: u64, cwd: u64, mut si: StartupInfo, mut pi: ProcessInfo) -> i32 = "CreateProcessW"
+    fn get_exit_code_process(h: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    fn terminate_process(h: u64, code: u32) -> i32 = "TerminateProcess"
+    fn load_library_ex_w(@ptr name: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    fn get_proc_address(module: u64, @ptr name: [u8]) -> u64 = "GetProcAddress"
+    fn free_library(module: u64) -> i32 = "FreeLibrary"
+    // bcrypt
+    fn bcrypt_open_algorithm_provider(mut alg: u64, @ptr alg_id: [u16], impl_: u64, flags: u32) -> i32 = "BCryptOpenAlgorithmProvider"
+    fn bcrypt_create_hash(alg: u64, mut hash: u64, hash_obj: u64, hash_obj_len: u32, secret: u64, secret_len: u32, flags: u32) -> i32 = "BCryptCreateHash"
+    fn bcrypt_hash_data(hash: u64, @ptr input: [u8], input_len: u32, flags: u32) -> i32 = "BCryptHashData"
+    fn bcrypt_finish_hash(hash: u64, @ptr mut output: [u8], output_len: u32, flags: u32) -> i32 = "BCryptFinishHash"
+    fn bcrypt_destroy_hash(hash: u64) -> i32 = "BCryptDestroyHash"
+    fn bcrypt_close_algorithm_provider(alg: u64, flags: u32) -> i32 = "BCryptCloseAlgorithmProvider"
+    // winmm audio
+    fn wave_in_get_num_devs() -> u32 = "waveInGetNumDevs"
+    fn wave_in_get_dev_caps_w(dev_id: u64, mut caps: WaveInCapsW, size: u32) -> u32 = "waveInGetDevCapsW"
+    fn wave_in_open(mut hwi: u64, dev_id: u32, fmt: WaveFormatEx, cb: u64, inst: u64, open_flags: u32) -> u32 = "waveInOpen"
+    fn wave_in_prepare_header(hwi: u64, mut hdr: WaveHdr, size: u32) -> u32 = "waveInPrepareHeader"
+    fn wave_in_add_buffer(hwi: u64, mut hdr: WaveHdr, size: u32) -> u32 = "waveInAddBuffer"
+    fn wave_in_start(hwi: u64) -> u32 = "waveInStart"
+    fn wave_in_stop(hwi: u64) -> u32 = "waveInStop"
+    fn wave_in_reset(hwi: u64) -> u32 = "waveInReset"
+    fn wave_in_unprepare_header(hwi: u64, mut hdr: WaveHdr, size: u32) -> u32 = "waveInUnprepareHeader"
+    fn wave_in_close(hwi: u64) -> u32 = "waveInClose"
+    fn play_sound_w(@ptr sound: Option<[u16]>, hmod: u64, flags: u32) -> i32 = "PlaySoundW"
+    @c_symbol("lstt_kb_hook")
+    fn kb_hook_addr() -> std.ffi.CFn<fn(i32, u64, i64) -> i64>;
+    @c_symbol("lstt_ms_hook")
+    fn ms_hook_addr() -> std.ffi.CFn<fn(i32, u64, i64) -> i64>;
+}
+
+// ---------------------------------------------------------------- string helpers
+
+pub fn sleep_ms(ms: u32) needs { Win32 } {
+    Win32.sleep_ms(ms)
+}
+
+/// UTF-8 to NUL-terminated UTF-16.
+pub fn to_wide_nul(s: str) -> Vec<u16> needs { Win32 } {
+    let cap = s.len() + 2u64
+    let buf = Vec.filled<u16>(cap, 0u16)
+    let n = {
+        let slice = buf.slice_mut(0, cap)
+        Win32.multi_byte_to_wide_char(CP_UTF8, 0u32, s, s.len().to_i32(), mut slice, cap.to_i32())
+    }
+    if n <= 0 { return [0u16].to_vec() }
+    let out = Vec.with_capacity<u16>(n.to_u64() + 1u64)
+    let i: u64 = 0
+    while i < n.to_u64() {
+        out.push(buf[i])
+        i += 1
+    }
+    out.push(0u16)
+    out
+}
+
+/// UTF-8 to UTF-16 units without a terminator.
+pub fn to_wide_units(s: str) -> Vec<u16> needs { Win32 } {
+    let cap = s.len() + 2u64
+    let buf = Vec.filled<u16>(cap, 0u16)
+    let n = {
+        let slice = buf.slice_mut(0, cap)
+        Win32.multi_byte_to_wide_char(CP_UTF8, 0u32, s, s.len().to_i32(), mut slice, cap.to_i32())
+    }
+    if n <= 0 { return Vec.new<u16>() }
+    let out = Vec.with_capacity<u16>(n.to_u64())
+    let i: u64 = 0
+    while i < n.to_u64() {
+        out.push(buf[i])
+        i += 1
+    }
+    out
+}
+
+/// Raw NUL-terminated UTF-16 pointer to UTF-8.
+pub fn wide_ptr_to_str(ptr: std.ffi.MutPtr<u8>, units: i32) -> Option<str> needs { Win32 } {
+    if units < 0 { return .None }
+    let cap = units.to_u64() * 4u64 + 8u64
+    let buf = Vec.filled<u8>(cap, 0u8)
+    let n = {
+        let slice = buf.slice_mut(0, cap)
+        Win32.wide_char_to_multi_byte(CP_UTF8, 0u32, ptr, units, mut slice, cap.to_i32(), 0u64, 0u64)
+    }
+    if n < 0 { return .None }
+    let text = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+pub fn wide_slice_to_str(units: [u16]) -> Option<str> needs { Win32 } {
+    let n = units.len()
+    if n == 0 { return .Some("") }
+    let cap = n * 4u64 + 8u64
+    let buf = Vec.filled<u8>(cap, 0u8)
+    let got = {
+        let slice = buf.slice_mut(0, cap)
+        Win32.wide_chars_to_utf8(CP_UTF8, 0u32, units, n.to_i32(), mut slice, cap.to_i32(), 0u64, 0u64)
+    }
+    if got < 0 { return .None }
+    let text = std.text.from_utf8_slice(buf.view_of()[0..got.to_u64()]) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+// ---------------------------------------------------------------- clipboard
+
+@derive(Eq) pub struct ClipboardSnapshot {
+    pub text: Option<str>
+    pub empty: bool
+    pub has_other: bool
+}
+
+fn open_clipboard_retry() -> bool needs { Win32 } {
+    let i: u32 = 0
+    while i < 12u32 {
+        if Win32.open_clipboard(0u64) != 0 { return true }
+        Win32.sleep_ms(20u32)
+        i += 1u32
+    }
+    false
+}
+
+/// Reads the clipboard's text, emptiness and whether non-text formats are present.
+pub fn clipboard_snapshot() -> Option<ClipboardSnapshot> needs { Win32 } {
+    if !open_clipboard_retry() { return .None }
+    let count = Win32.count_clipboard_formats()
+    if count == 0 {
+        let _ = Win32.close_clipboard()
+        return .Some(ClipboardSnapshot { text: .None, empty: true, has_other: false })
+    }
+    let text: Option<str> = .None
+    if Win32.is_clipboard_format_available(CF_UNICODETEXT) != 0 {
+        if Win32.get_clipboard_data(CF_UNICODETEXT) is .Some(h) {
+            if Win32.global_lock(h) is .Some(ptr) {
+                let len = Win32.lstrlen_w(ptr)
+                if len >= 0 {
+                    text = wide_ptr_to_str(ptr, len)
+                }
+                let _ = Win32.global_unlock(h)
+            }
+        }
+    }
+    let has_other = false
+    let fmt: u32 = 0
+    while true {
+        fmt = Win32.enum_clipboard_formats(fmt)
+        if fmt == 0u32 { break }
+        if fmt != CF_UNICODETEXT && fmt != CF_TEXT && fmt != CF_OEMTEXT && fmt != CF_LOCALE {
+            has_other = true
+            break
+        }
+    }
+    let _ = Win32.close_clipboard()
+    .Some(ClipboardSnapshot { text, empty: false, has_other })
+}
+
+pub fn clipboard_empty() -> bool needs { Win32 } {
+    if !open_clipboard_retry() { return false }
+    let ok = Win32.empty_clipboard() != 0
+    let _ = Win32.close_clipboard()
+    ok
+}
+
+pub fn clipboard_set_text(text: str) -> bool needs { Win32 } {
+    let wide = to_wide_nul(text)
+    let bytes = wide.len() * 2u64
+    let .Some(handle) = Win32.global_alloc(GMEM_MOVEABLE, bytes) else { return false }
+    let .Some(raw) = Win32.global_lock(handle) else {
+        let _ = Win32.global_free(handle)
+        return false
+    }
+    Win32.rtl_copy_u16_to_raw(raw, wide.view_of(), bytes)
+    let _ = Win32.global_unlock(handle)
+    if !open_clipboard_retry() {
+        let _ = Win32.global_free(handle)
+        return false
+    }
+    let empty_ok = Win32.empty_clipboard() != 0
+    if !empty_ok {
+        let _ = Win32.close_clipboard()
+        let _ = Win32.global_free(handle)
+        return false
+    }
+    let sent = Win32.set_clipboard_data(CF_UNICODETEXT, handle)
+    let _ = Win32.close_clipboard()
+    if sent is .None {
+        let _ = Win32.global_free(handle)
+        return false
+    }
+    true
+}
+
+pub fn clipboard_restore(snap: ClipboardSnapshot) -> bool needs { Win32 } {
+    if snap.text is .Some(t) { return clipboard_set_text(t) }
+    if snap.empty { return clipboard_empty() }
+    false
+}
+
+// ---------------------------------------------------------------- input injection
+
+fn key_event(vk: u16, scan: u16, flags: u32) -> InputKeyboard {
+    InputKeyboard {
+        typ: 1u32,
+        pad1: 0u32,
+        w_vk: vk,
+        w_scan: scan,
+        dw_flags: flags,
+        time: 0u32,
+        dw_extra_info: INJECT_MAGIC,
+        pad3: 0u64,
+    }
+}
+
+pub fn send_ctrl_v() -> bool needs { Win32 } {
+    let events = [
+        key_event(0x11u16, 0u16, 0u32),
+        key_event(0x56u16, 0u16, 0u32),
+        key_event(0x56u16, 0u16, 2u32),
+        key_event(0x11u16, 0u16, 2u32),
+    ]
+    Win32.send_input(4u32, events, 40i32) == 4u32
+}
+
+pub fn send_unicode(text: str) -> bool needs { Win32 } {
+    let units = to_wide_units(text)
+    let total = units.len()
+    if total == 0 { return true }
+    let events = Vec.with_capacity<InputKeyboard>(512u64)
+    let chunk: u32 = 0
+    let i: u64 = 0
+    while i < total {
+        let c = units[i]
+        if c == 13u16 {
+            if i + 1u64 < total && units[i + 1u64] == 10u16 {
+                i += 1u64
+                continue
+            }
+        }
+        if c == 13u16 || c == 10u16 {
+            events.push(key_event(0x0Du16, 0u16, 0u32))
+            events.push(key_event(0x0Du16, 0u16, 2u32))
+        } else {
+            events.push(key_event(0u16, c, 4u32))
+            events.push(key_event(0u16, c, 6u32))
+        }
+        chunk += 1u32
+        if chunk >= 64u32 || events.len() >= 240u64 {
+            let n = events.len().to_u32()
+            let sent = Win32.send_input(n, events.view_of(), 40i32)
+            if sent != n { return false }
+            events.clear()
+            chunk = 0u32
+            Win32.sleep_ms(2u32)
+        }
+        i += 1u64
+    }
+    if events.len() > 0u64 {
+        let n = events.len().to_u32()
+        if Win32.send_input(n, events.view_of(), 40i32) != n { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------- foreground / misc
+
+pub fn foreground_window() -> u64 needs { Win32 } {
+    Win32.get_foreground_window()
+}
+
+pub fn restore_foreground(hwnd: u64) needs { Win32 } {
+    if hwnd == 0u64 || Win32.is_window(hwnd) == 0 { return }
+    let buf = Vec.filled<u16>(64u64, 0u16)
+    let n = {
+        let slice = buf.slice_mut(0, 64u64)
+        Win32.get_class_name_w(hwnd, mut slice, 64i32)
+    }
+    if n > 0 {
+        let cls = wide_slice_to_str(buf.view_of()[0..n.to_u64()]) ?? ""
+        if cls == "Shell_TrayWnd" || cls == "WorkerW" || cls == "Progman" || cls == "TrayNotifyWnd" { return }
+    }
+    let _ = Win32.set_foreground_window(hwnd)
+}
+
+pub fn message_box(text: str, title: str) needs { Win32 } {
+    let wt = to_wide_nul(text)
+    let wh = to_wide_nul(title)
+    let _ = Win32.message_box_w(0u64, wt.view_of(), wh.view_of(), 0x40u32)
+}
+
+/// Returns the single-instance mutex handle, or 0 when another instance already owns it.
+pub fn single_instance() -> u64 needs { Win32 } {
+    let name = to_wide_nul("Local\\LSTT_Dictation_Tray")
+    let h = Win32.create_mutex_w(0u64, 0i32, name.view_of())
+    if h == 0u64 { return 0u64 }
+    if Win32.get_last_error() == 183u32 {
+        let _ = Win32.close_handle(h)
+        return 0u64
+    }
+    h
+}
+
+pub fn close_handle(h: u64) needs { Win32 } {
+    let _ = Win32.close_handle(h)
+}
+
+// ---------------------------------------------------------------- files / hashing
+
+pub fn library_load(path: str) -> u64 needs { Win32 } {
+    // The loader only applies LOAD_WITH_ALTERED_SEARCH_PATH to backslash paths.
+    let win_path = std.text.replace_ascii_byte(path, 47u8, 92u8)
+    let wide = to_wide_nul(win_path)
+    Win32.load_library_ex_w(wide.view_of(), 0u64, 8u32)
+}
+
+pub fn library_symbol(lib: u64, name: str) -> u64 needs { Win32 } {
+    let z = std.bytes.of_str(name)
+    z.push(0u8)
+    Win32.get_proc_address(lib, z.view_of())
+}
+
+pub fn library_free(lib: u64) needs { Win32 } {
+    let _ = Win32.free_library(lib)
+}
+
+pub fn file_size(path: str) -> i64 needs { Win32 } {
+    let wide = to_wide_nul(path)
+    let attr = FileAttrData {}
+    if Win32.get_file_attributes_ex_w(wide.view_of(), 0u32, mut attr) == 0 { return -1i64 }
+    let size = (attr.size_hi.to_u64() << 32u64) | attr.size_lo.to_u64()
+    size.to_i64()
+}
+
+pub fn move_file(from: str, to: str) -> bool needs { Win32 } {
+    let wf = to_wide_nul(from)
+    let wt = to_wide_nul(to)
+    Win32.move_file_ex_w(wf.view_of(), wt.view_of(), 9u32) != 0
+}
+
+pub fn sha256_file(path: str) -> Option<str> needs { Win32 } {
+    let wide = to_wide_nul(path)
+    let file = Win32.create_file_w(wide.view_of(), 0x80000000u32, 3u32, 0u64, 3u32, 0x08000000u32, 0u64)
+    if file == INVALID_HANDLE_VALUE || file == 0u64 { return .None }
+    let alg: u64 = 0
+    let alg_name = to_wide_nul("SHA256")
+    if Win32.bcrypt_open_algorithm_provider(mut alg, alg_name.view_of(), 0u64, 0u32) != 0 {
+        let _ = Win32.close_handle(file)
+        return .None
+    }
+    let hash: u64 = 0
+    if Win32.bcrypt_create_hash(alg, mut hash, 0u64, 0u32, 0u64, 0u32, 0u32) != 0 {
+        let _ = Win32.bcrypt_close_algorithm_provider(alg, 0u32)
+        let _ = Win32.close_handle(file)
+        return .None
+    }
+    let chunk_len: u64 = 1048576u64
+    let buf = Vec.filled<u8>(chunk_len, 0u8)
+    let ok = true
+    while true {
+        let got: u32 = 0
+        let read_ok = {
+            let slice = buf.slice_mut(0, chunk_len)
+            Win32.read_file(file, mut slice, chunk_len.to_u32(), mut got, 0u64)
+        }
+        if read_ok == 0 {
+            ok = false
+            break
+        }
+        if got == 0u32 { break }
+        if Win32.bcrypt_hash_data(hash, buf.view_of()[0..got.to_u64()], got, 0u32) != 0 {
+            ok = false
+            break
+        }
+    }
+    let digest = Vec.filled<u8>(32u64, 0u8)
+    let finish_ok = {
+        let dslice = digest.slice_mut(0, 32u64)
+        Win32.bcrypt_finish_hash(hash, mut dslice, 32u32, 0u32)
+    }
+    if finish_ok != 0 { ok = false }
+    let _ = Win32.bcrypt_destroy_hash(hash)
+    let _ = Win32.bcrypt_close_algorithm_provider(alg, 0u32)
+    let _ = Win32.close_handle(file)
+    if !ok { return .None }
+    .Some(std.enc.hex_str(digest.view_of()))
+}
+
+// ---------------------------------------------------------------- download child (curl)
+
+fn quote_wide(mut out: Vec<u16>, arg: str) needs { Win32 } {
+    out.push(34u16)
+    let w = to_wide_units(arg)
+    let i: u64 = 0
+    while i < w.len() {
+        if w[i] == 34u16 { out.push(92u16) }
+        out.push(w[i])
+        i += 1u64
+    }
+    out.push(34u16)
+}
+
+fn append_str(mut out: Vec<u16>, s: str) needs { Win32 } {
+    let w = to_wide_units(s)
+    let i: u64 = 0
+    while i < w.len() {
+        out.push(w[i])
+        i += 1u64
+    }
+}
+
+/// Starts curl.exe to fetch `url` into `part_path` (resumable). Returns the process handle, or 0 on failure.
+pub fn download_start(url: str, part_path: str) -> u64 needs { Win32 } {
+    let sysbuf = Vec.filled<u16>(260u64, 0u16)
+    let sslice = sysbuf.slice_mut(0, 260u64)
+    let slen = Win32.get_system_directory_w(mut sslice, 260u32)
+    let curl = ""
+    if slen > 0u32 && slen < 250u32 {
+        let dir = wide_slice_to_str(sysbuf.view_of()[0..slen.to_u64()]) ?? ""
+        let cand = "${dir}\\curl.exe"
+        let wcand = to_wide_nul(cand)
+        if Win32.get_file_attributes_w(wcand.view_of()) != 0xFFFFFFFFu32 {
+            curl = cand
+        }
+    }
+    if curl.is_empty() { curl = "curl.exe" }
+
+    let cmd_line = Vec.with_capacity<u16>(4096u64)
+    quote_wide(mut cmd_line, curl)
+    append_str(mut cmd_line, " -L --fail --retry 3 --connect-timeout 30 -C - -sS -o ")
+    quote_wide(mut cmd_line, part_path)
+    append_str(mut cmd_line, " ")
+    quote_wide(mut cmd_line, url)
+    cmd_line.push(0u16)
+
+    let si = StartupInfo { cb: 104u32 }
+    let pi = ProcessInfo {}
+    let cl = cmd_line.slice_mut(0, cmd_line.len())
+    if Win32.create_process_w(0u64, mut cl, 0u64, 0u64, 0i32, 0x08000000u32, 0u64, 0u64, mut si, mut pi) == 0 {
+        return 0u64
+    }
+    let _ = Win32.close_handle(pi.thread)
+    pi.process
+}
+
+/// -2 no process, -1 still running, >= 0 exit code (handle is closed when done).
+pub fn download_poll(proc: u64) -> i32 needs { Win32 } {
+    if proc == 0u64 { return -2i32 }
+    let code: u32 = 0
+    if Win32.get_exit_code_process(proc, mut code) == 0 { return -3i32 }
+    if code == 259u32 { return -1i32 }
+    let _ = Win32.close_handle(proc)
+    code.to_i32()
+}
+
+pub fn download_cancel(proc: u64) needs { Win32 } {
+    if proc == 0u64 { return }
+    let _ = Win32.terminate_process(proc, 1u32)
+    let _ = Win32.close_handle(proc)
+}
+
+pub fn play_sound_file(path: str) -> bool needs { Win32 } {
+    let win_path = std.text.replace_ascii_byte(path, 47u8, 92u8)
+    let w = to_wide_nul(win_path)
+    let snd: Option<[u16]> = .Some(w.view_of())
+    Win32.play_sound_w(snd, 0u64, 0x00020003u32) != 0
+}
+
+pub fn stop_sound() needs { Win32 } {
+    let snd: Option<[u16]> = .None
+    let _ = Win32.play_sound_w(snd, 0u64, 0u32)
+}
+
+// ---------------------------------------------------------------- worker queues (std.hot shared box)
+
+@derive(Eq) pub struct WorkerCmd {
+    pub kind: i32
+    pub gen: u32
+    pub insert_mode: i32
+    pub restore: bool
+    pub settle_ms: u64
+    pub target_hwnd: u64
+    pub style: str
+    pub path: str
+}
+
+@derive(Eq) pub struct WorkerEvent {
+    pub kind: i32
+    pub gen: u32
+    pub text: str
+}
+
+struct Queues {
+    priv cmds: Vec<WorkerCmd>
+    priv events: Vec<WorkerEvent>
+    priv exe: str
+    priv shaders: str
+    priv native_dir: str
+    priv paths_set: bool
+}
+
+/// Creates the shared UI/worker queue box; returns 0 if no slot is available.
+pub fn queues_new() -> u64 {
+    let q = Queues {
+        cmds: Vec.new<WorkerCmd>(),
+        events: Vec.new<WorkerEvent>(),
+        exe: "",
+        shaders: "",
+        native_dir: "",
+        paths_set: false,
+    }
+    match std.hot.try_box_new_shared<Queues>(q) {
+        .Ok(h) => h,
+        .Err(_) => 0u64,
+    }
+}
+
+pub fn queues_drop(handle: u64) {
+    if handle != 0u64 { let _ = std.hot.try_box_drop<Queues>(handle) }
+}
+
+pub fn worker_set_paths(handle: u64, exe: str, shaders: str, native_dir: str) {
+    if handle == 0u64 { return }
+    loop {
+        let done: Option<bool> = std.hot.try_with_box_mut<Queues, bool>(handle) { mut q =>
+            q.exe = exe.clone()
+            q.shaders = shaders.clone()
+            q.native_dir = native_dir.clone()
+            q.paths_set = true
+            true
+        }
+        if done is .Some(_) { return }
+    }
+}
+
+pub fn worker_get_paths(handle: u64) -> Option<(str, str, str)> {
+    if handle == 0u64 { return .None }
+    loop {
+        let got: Option<Option<(str, str, str)>> = std.hot.try_with_box_mut<Queues, Option<(str, str, str)>>(handle) { mut q =>
+            if q.paths_set { .Some((q.exe.clone(), q.shaders.clone(), q.native_dir.clone())) } else { .None }
+        }
+        if got is .Some(inner) { return inner }
+    }
+}
+
+pub fn cmd_push(
+    handle: u64, kind: i32, gen: u32, insert_mode: i32, restore: bool, settle_ms: u64, target_hwnd: u64, style: str, path: str,
+) -> bool {
+    if handle == 0u64 { return false }
+    let cmd = WorkerCmd { kind, gen, insert_mode, restore, settle_ms, target_hwnd, style: style.clone(), path: path.clone() }
+    loop {
+        let res: Option<bool> = std.hot.try_with_box_mut<Queues, bool>(handle) { mut q =>
+            if q.cmds.len() >= 64u64 {
+                false
+            } else {
+                q.cmds.push(cmd.clone())
+                true
+            }
+        }
+        if res is .Some(v) { return v }
+    }
+}
+
+pub fn cmd_has(handle: u64) -> bool {
+    if handle == 0u64 { return false }
+    loop {
+        let res: Option<bool> = std.hot.try_with_box_mut<Queues, bool>(handle) { mut q => q.cmds.len() > 0u64 }
+        if res is .Some(v) { return v }
+    }
+}
+
+pub fn cmd_pop(handle: u64) -> Option<WorkerCmd> {
+    if handle == 0u64 { return .None }
+    loop {
+        let res: Option<Option<WorkerCmd>> = std.hot.try_with_box_mut<Queues, Option<WorkerCmd>>(handle) { mut q =>
+            if q.cmds.len() == 0u64 {
+                .None
+            } else {
+                let first = q.cmds[0].clone()
+                let dummy = WorkerCmd {
+                    kind: 0, gen: 0u32, insert_mode: 0, restore: false, settle_ms: 0u64, target_hwnd: 0u64, style: "", path: "",
+                }
+                let _removed = q.cmds.remove(0u64) catch { std.NotFound { .. } => dummy }
+                .Some(first)
+            }
+        }
+        if res is .Some(inner) { return inner }
+    }
+}
+
+pub fn event_push(handle: u64, kind: i32, gen: u32, text: str) {
+    if handle == 0u64 { return }
+    let ev = WorkerEvent { kind, gen, text: text.clone() }
+    loop {
+        let done: Option<bool> = std.hot.try_with_box_mut<Queues, bool>(handle) { mut q =>
+            if q.events.len() < 128u64 { q.events.push(ev.clone()) }
+            true
+        }
+        if done is .Some(_) { return }
+    }
+}
+
+pub fn event_pop(handle: u64) -> Option<WorkerEvent> {
+    if handle == 0u64 { return .None }
+    loop {
+        let res: Option<Option<WorkerEvent>> = std.hot.try_with_box_mut<Queues, Option<WorkerEvent>>(handle) { mut q =>
+            if q.events.len() == 0u64 {
+                .None
+            } else {
+                let first = q.events[0].clone()
+                let dummy = WorkerEvent { kind: 0, gen: 0u32, text: "" }
+                let _removed = q.events.remove(0u64) catch { std.NotFound { .. } => dummy }
+                .Some(first)
+            }
+        }
+        if res is .Some(inner) { return inner }
+    }
+}

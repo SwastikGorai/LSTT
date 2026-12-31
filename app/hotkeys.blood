@@ -1,0 +1,374 @@
+namespace lstt.hotkeys
+
+pub const MOD_CTRL: u32 = 1
+pub const MOD_SHIFT: u32 = 2
+pub const MOD_ALT: u32 = 4
+pub const MOD_WIN: u32 = 8
+
+pub const VK_ESCAPE: u32 = 27
+pub const BUTTON_X1: i32 = 0
+pub const BUTTON_X2: i32 = 1
+pub const BUTTON_MIDDLE: i32 = 2
+
+@derive(Copy, Eq) pub enum HotkeyKind { Keyboard, Mouse }
+
+@derive(Copy) pub struct BadHotkey {}
+
+@derive(Eq) pub struct Hotkey {
+    pub kind: HotkeyKind
+    pub mods: u32
+    pub vk: u32
+    pub button: i32
+    pub spec: str
+}
+
+pub fn mod_group(vk: u32) -> u32 {
+    if vk == 0x11u32 || vk == 0xA2u32 || vk == 0xA3u32 { return MOD_CTRL }
+    if vk == 0x10u32 || vk == 0xA0u32 || vk == 0xA1u32 { return MOD_SHIFT }
+    if vk == 0x12u32 || vk == 0xA4u32 || vk == 0xA5u32 { return MOD_ALT }
+    if vk == 0x5Bu32 || vk == 0x5Cu32 { return MOD_WIN }
+    0u32
+}
+
+pub fn main_modifier_bit(vk: u32) -> u32 {
+    match vk {
+        0xA2 => 1u32,
+        0xA3 => 2u32,
+        0xA0 => 4u32,
+        0xA1 => 8u32,
+        0xA4 => 16u32,
+        0xA5 => 32u32,
+        0x5B => 64u32,
+        0x5C => 128u32,
+        _ => 0u32,
+    }
+}
+
+pub fn mod_token_for_bit(bit: u32) -> str {
+    match bit {
+        1 => "ctrl_l",
+        2 => "ctrl_r",
+        4 => "shift_l",
+        8 => "shift_r",
+        16 => "alt_l",
+        32 => "alt_r",
+        64 => "win_l",
+        128 => "win_r",
+        _ => "",
+    }
+}
+
+pub fn mod_token_for_vk(vk: u32) -> Option<str> {
+    let bit = main_modifier_bit(vk)
+    if bit == 0 { return .None }
+    .Some(mod_token_for_bit(bit))
+}
+
+pub fn mods_from_held(held: u32) -> u32 {
+    let m: u32 = 0
+    if (held & 3u32) != 0 { m |= MOD_CTRL }
+    if (held & 12u32) != 0 { m |= MOD_SHIFT }
+    if (held & 48u32) != 0 { m |= MOD_ALT }
+    if (held & 192u32) != 0 { m |= MOD_WIN }
+    m
+}
+
+pub fn vk_for_mod_token(name: str) -> Option<u32> {
+    match name {
+        "ctrl_l" => .Some(0xA2u32),
+        "ctrl_r" => .Some(0xA3u32),
+        "shift_l" => .Some(0xA0u32),
+        "shift_r" => .Some(0xA1u32),
+        "alt_l" => .Some(0xA4u32),
+        "alt_r" => .Some(0xA5u32),
+        "win_l" => .Some(0x5Bu32),
+        "win_r" => .Some(0x5Cu32),
+        _ => .None,
+    }
+}
+
+pub fn mod_alias(part: str) -> str {
+    match part {
+        "control" => "ctrl",
+        "windows" => "win",
+        "meta" => "win",
+        "option" => "alt",
+        _ => part.clone(),
+    }
+}
+
+pub fn mod_flag_for_name(name: str) -> u32 {
+    match name {
+        "ctrl" => MOD_CTRL,
+        "shift" => MOD_SHIFT,
+        "alt" => MOD_ALT,
+        "win" => MOD_WIN,
+        _ => 0u32,
+    }
+}
+
+pub fn format_combo(mods: u32, main: str) -> str {
+    let out = ""
+    if (mods & MOD_CTRL) != 0 { out.push("ctrl+") }
+    if (mods & MOD_ALT) != 0 { out.push("alt+") }
+    if (mods & MOD_SHIFT) != 0 { out.push("shift+") }
+    if (mods & MOD_WIN) != 0 { out.push("win+") }
+    out.push(main)
+    out
+}
+
+priv fn byte_str(b: u8) -> str {
+    let v = Vec.with_capacity<u8>(1)
+    v.push(b)
+    std.text.from_utf8_slice(v.view_of()) catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+pub fn vk_for_name(name: str) -> Option<u32> {
+    match name {
+        "backspace" => return .Some(0x08u32),
+        "tab" => return .Some(0x09u32),
+        "enter" => return .Some(0x0Du32),
+        "pause" => return .Some(0x13u32),
+        "caps_lock" => return .Some(0x14u32),
+        "esc" => return .Some(0x1Bu32),
+        "space" => return .Some(0x20u32),
+        "page_up" => return .Some(0x21u32),
+        "page_down" => return .Some(0x22u32),
+        "end" => return .Some(0x23u32),
+        "home" => return .Some(0x24u32),
+        "left" => return .Some(0x25u32),
+        "up" => return .Some(0x26u32),
+        "right" => return .Some(0x27u32),
+        "down" => return .Some(0x28u32),
+        "print_screen" => return .Some(0x2Cu32),
+        "insert" => return .Some(0x2Du32),
+        "delete" => return .Some(0x2Eu32),
+        "menu" => return .Some(0x5Du32),
+        "sleep" => return .Some(0x5Fu32),
+        "num_lock" => return .Some(0x90u32),
+        "scroll_lock" => return .Some(0x91u32),
+        "num_multiply" => return .Some(0x6Au32),
+        "num_add" => return .Some(0x6Bu32),
+        "num_separator" => return .Some(0x6Cu32),
+        "num_subtract" => return .Some(0x6Du32),
+        "num_decimal" => return .Some(0x6Eu32),
+        "num_divide" => return .Some(0x6Fu32),
+        "volume_up" => return .Some(0xACu32),
+        "volume_down" => return .Some(0xADu32),
+        "mute" => return .Some(0xAEu32),
+        "media_play_pause" => return .Some(0xAFu32),
+        "media_next" => return .Some(0xB0u32),
+        "media_prev" => return .Some(0xB1u32),
+        "media_stop" => return .Some(0xB2u32),
+        ";" => return .Some(0xBAu32),
+        "=" => return .Some(0xBBu32),
+        "," => return .Some(0xBCu32),
+        "-" => return .Some(0xBDu32),
+        "." => return .Some(0xBEu32),
+        "/" => return .Some(0xBFu32),
+        "`" => return .Some(0xC0u32),
+        "[" => return .Some(0xDBu32),
+        "\\" => return .Some(0xDCu32),
+        "]" => return .Some(0xDDu32),
+        "'" => return .Some(0xDEu32),
+        _ => {}
+    }
+    if name.len() == 1 {
+        let b = name.byte(0)
+        if b >= 97u8 && b <= 122u8 { return .Some(0x41u32 + (b - 97u8).to_u32()) }
+        if b >= 48u8 && b <= 57u8 { return .Some(0x30u32 + (b - 48u8).to_u32()) }
+    }
+    if name.starts_with("num") && name.len() == 4 {
+        let b = name.byte(3)
+        if b >= 48u8 && b <= 57u8 { return .Some(0x60u32 + (b - 48u8).to_u32()) }
+    }
+    if name.starts_with("f") && name.len() >= 2 && name.len() <= 3 {
+        let n = std.num.parse_u64(name[1..name.len()]) catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+        if n >= 1 && n <= 24 { return .Some(0x6Fu32 + n.to_u32()) }
+    }
+    .None
+}
+
+pub fn name_for_vk(vk: u32) -> Option<str> {
+    if vk >= 0x41u32 && vk <= 0x5Au32 {
+        return .Some(byte_str((97u32 + (vk - 0x41u32)).to_u8()))
+    }
+    if vk >= 0x30u32 && vk <= 0x39u32 {
+        return .Some(byte_str((48u32 + (vk - 0x30u32)).to_u8()))
+    }
+    if vk >= 0x60u32 && vk <= 0x69u32 {
+        return .Some("num${vk - 0x60u32}")
+    }
+    if vk >= 0x70u32 && vk <= 0x87u32 {
+        return .Some("f${vk - 0x6Fu32}")
+    }
+    match vk {
+        0x08 => .Some("backspace"),
+        0x09 => .Some("tab"),
+        0x0D => .Some("enter"),
+        0x13 => .Some("pause"),
+        0x14 => .Some("caps_lock"),
+        0x1B => .Some("esc"),
+        0x20 => .Some("space"),
+        0x21 => .Some("page_up"),
+        0x22 => .Some("page_down"),
+        0x23 => .Some("end"),
+        0x24 => .Some("home"),
+        0x25 => .Some("left"),
+        0x26 => .Some("up"),
+        0x27 => .Some("right"),
+        0x28 => .Some("down"),
+        0x2C => .Some("print_screen"),
+        0x2D => .Some("insert"),
+        0x2E => .Some("delete"),
+        0x5D => .Some("menu"),
+        0x5F => .Some("sleep"),
+        0x90 => .Some("num_lock"),
+        0x91 => .Some("scroll_lock"),
+        0x6A => .Some("num_multiply"),
+        0x6B => .Some("num_add"),
+        0x6C => .Some("num_separator"),
+        0x6D => .Some("num_subtract"),
+        0x6E => .Some("num_decimal"),
+        0x6F => .Some("num_divide"),
+        0xAC => .Some("volume_up"),
+        0xAD => .Some("volume_down"),
+        0xAE => .Some("mute"),
+        0xAF => .Some("media_play_pause"),
+        0xB0 => .Some("media_next"),
+        0xB1 => .Some("media_prev"),
+        0xB2 => .Some("media_stop"),
+        0xBA => .Some(";"),
+        0xBB => .Some("="),
+        0xBC => .Some(","),
+        0xBD => .Some("-"),
+        0xBE => .Some("."),
+        0xBF => .Some("/"),
+        0xC0 => .Some("`"),
+        0xDB => .Some("["),
+        0xDC => .Some("\\"),
+        0xDD => .Some("]"),
+        0xDE => .Some("'"),
+        _ => .None,
+    }
+}
+
+pub fn parse_hotkey(spec: str) -> Hotkey fails { BadHotkey } {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() { fail BadHotkey {} }
+    let raw = std.text.ascii_lower_str(trimmed)
+    if raw.starts_with("mouse.") {
+        let button = raw[6..raw.len()]
+        let idx: i32 = if button == "x1" { BUTTON_X1 } else if button == "x2" { BUTTON_X2 } else if button == "middle" { BUTTON_MIDDLE } else { fail BadHotkey {} }
+        return Hotkey { kind: HotkeyKind.Mouse, mods: 0u32, vk: 0u32, button: idx, spec: "mouse.${button}" }
+    }
+    let parts = raw.split("+")
+    let mods: u32 = 0
+    let main: Option<str> = .None
+    for p0 in parts {
+        let p = mod_alias(p0.trim())
+        if p.is_empty() { fail BadHotkey {} }
+        let flag = mod_flag_for_name(p)
+        if flag != 0 {
+            mods |= flag
+        } else if main is .None {
+            main = .Some(p.clone())
+        } else {
+            fail BadHotkey {}
+        }
+    }
+    let .Some(m) = main else { fail BadHotkey {} }
+    if vk_for_mod_token(m) is .Some(mvk) {
+        if mods != 0 { fail BadHotkey {} }
+        return Hotkey { kind: HotkeyKind.Keyboard, mods: 0u32, vk: mvk, button: 0, spec: m }
+    }
+    let .Some(vk) = vk_for_name(m) else { fail BadHotkey {} }
+    Hotkey { kind: HotkeyKind.Keyboard, mods, vk, button: 0, spec: format_combo(mods, m) }
+}
+
+pub fn main_is_modifier(hk: Hotkey) -> bool {
+    hk.kind is HotkeyKind.Keyboard && hk.mods == 0 && main_modifier_bit(hk.vk) != 0
+}
+
+@derive(Copy) pub struct HookConfig {
+    pub kind: i32
+    pub toggle: i32
+    pub vk: u32
+    pub mods: u32
+    pub main_is_modifier: i32
+    pub button: i32
+}
+
+pub fn hook_config(hk: Hotkey, mode: str) -> HookConfig {
+    HookConfig {
+        kind: if hk.kind is HotkeyKind.Mouse { 1 } else { 0 },
+        toggle: if mode == "toggle" { 1 } else { 0 },
+        vk: hk.vk,
+        mods: hk.mods,
+        main_is_modifier: if main_is_modifier(hk) { 1 } else { 0 },
+        button: hk.button,
+    }
+}
+
+@derive(Eq) pub struct CaptureResult {
+    pub done: bool
+    pub spec: str
+    pub has_spec: bool
+}
+
+pub fn capture_none() -> CaptureResult { CaptureResult { done: false, spec: "", has_spec: false } }
+
+@derive(Copy) pub struct KeyCapture {
+    pub held: u32 = 0
+    pub done: bool = false
+}
+
+pub fn key_capture_feed(mut k: KeyCapture, vk: u32, down: bool) -> CaptureResult {
+    if k.done { return CaptureResult { done: true, spec: "", has_spec: false } }
+    if down {
+        if vk == VK_ESCAPE {
+            k.done = true
+            return CaptureResult { done: true, spec: "", has_spec: false }
+        }
+        let bit = main_modifier_bit(vk)
+        if bit != 0 {
+            if (k.held & bit) != 0 { return capture_none() }
+            k.held |= bit
+            return capture_none()
+        }
+        if name_for_vk(vk) is .Some(name) {
+            let mods = mods_from_held(k.held)
+            k.done = true
+            return CaptureResult { done: true, spec: format_combo(mods, name), has_spec: true }
+        }
+        return capture_none()
+    }
+    let bit = main_modifier_bit(vk)
+    if bit != 0 && (k.held & bit) != 0 {
+        k.held -= bit
+        if k.held == 0 {
+            k.done = true
+            return CaptureResult { done: true, spec: mod_token_for_bit(bit), has_spec: true }
+        }
+    }
+    capture_none()
+}
+
+@derive(Copy) pub struct MouseCapture {
+    pub done: bool = false
+}
+
+pub fn mouse_capture_feed(mut m: MouseCapture, button: i32, down: bool) -> CaptureResult {
+    if m.done { return CaptureResult { done: true, spec: "", has_spec: false } }
+    if down && button >= 0 && button <= 2 {
+        let name = if button == BUTTON_X1 { "x1" } else if button == BUTTON_X2 { "x2" } else { "middle" }
+        m.done = true
+        return CaptureResult { done: true, spec: "mouse.${name}", has_spec: true }
+    }
+    capture_none()
+}

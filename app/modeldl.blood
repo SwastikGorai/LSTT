@@ -1,0 +1,62 @@
+namespace lstt.modeldl
+
+pub const MODEL_REPO: str = "handy-computer/cohere-transcribe-2.0-nano-gguf"
+pub const MODEL_REVISION: str = "e964315c3683c5c767418452ccce0819f455ac11"
+pub const MODEL_FILE: str = "cohere-transcribe-2.0-nano-Q8_0.gguf"
+pub const MODEL_URL: str = "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf"
+pub const MODEL_SIZE: u64 = 527797280
+pub const MODEL_SHA256: str = "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89"
+
+pub fn part_path(dest: str) -> str {
+    "${dest}.part"
+}
+
+pub fn sha256_file_hex(path: str) -> Option<str> needs { lstt.win32.Win32 } {
+    lstt.win32.sha256_file(path)
+}
+
+pub fn verify_file(path: str, want_size: u64, want_sha: str) -> bool needs { lstt.win32.Win32 } {
+    if lstt.win32.file_size(path) != want_size.to_i64() { return false }
+    sha256_file_hex(path) == .Some(want_sha.clone())
+}
+
+/// Starts or resumes the official model download into `dest.part`. Returns the curl process handle, or 0 on failure.
+pub fn start_download(dest: str) -> u64 needs { lstt.win32.Win32, std.sys.Fs } {
+    let dir = std.path.parent(dest) catch {
+        std.NotFound { .. } => "",
+    }
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => return 0u64,
+        }
+    }
+    lstt.win32.download_start(MODEL_URL, part_path(dest))
+}
+
+/// After curl exits successfully: verifies the .part file and atomically publishes it to `dest`.
+pub fn finish_download(dest: str) -> bool needs { lstt.win32.Win32, std.sys.Fs } {
+    let part = part_path(dest)
+    if !verify_file(part, MODEL_SIZE, MODEL_SHA256) {
+        let sz = lstt.win32.file_size(part)
+        if sz == MODEL_SIZE.to_i64() {
+            // full-size file with a bad digest: drop it so the next attempt starts clean
+            let _ = std.sys.Fs.remove(part) catch { std.sys.IoError { .. } => () }
+        }
+        return false
+    }
+    if !lstt.win32.move_file(part, dest) { return false }
+    verify_file(dest, MODEL_SIZE, MODEL_SHA256)
+}
+
+pub fn poll_download(proc: u64) -> i32 needs { lstt.win32.Win32 } {
+    lstt.win32.download_poll(proc)
+}
+
+pub fn cancel_download(proc: u64) needs { lstt.win32.Win32 } {
+    lstt.win32.download_cancel(proc)
+}
+
+pub fn download_progress(dest: str) -> u64 needs { lstt.win32.Win32 } {
+    let sz = lstt.win32.file_size(part_path(dest))
+    if sz < 0 { 0u64 } else { sz.to_u64() }
+}

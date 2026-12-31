@@ -1,0 +1,72 @@
+#version 450
+// Fused encoder residual + RMSNorm + Q8_0 quantize:
+// x[row] += scale * tmp[row] (in place), y = x * rsqrt(mean(x^2) + eps) * w,
+// writes y as f32 only when write_y != 0 (dumps / --f32 path), always writes the Q8_0 blocks
+// for the next gemm_q8a. same math as residual + rmsnorm_q8, one pass instead of two dispatches.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+struct block_q8_0 {
+    float16_t d;
+    int8_t qs[32];
+};
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Tmp { float tmp[]; };
+layout(std430, binding = 2) readonly buffer W { float w[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+layout(std430, binding = 4) writeonly buffer Q { block_q8_0 outb[]; };
+layout(push_constant, std430) uniform PC { uint M; uint C; uint eps_bits; uint scale_bits; uint write_y; };
+
+shared float red[8];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (row >= M) return;
+    const uint tid = gl_LocalInvocationID.x;
+    const float scale = uintBitsToFloat(scale_bits);
+    float sum = 0.0;
+    for (uint j = tid; j < C; j += 256u) {
+        const float v = x[row * C + j] + scale * tmp[row * C + j];
+        x[row * C + j] = v;
+        sum += v * v;
+    }
+    const float s = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = s;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) tot += red[i];
+    const float eps = uintBitsToFloat(eps_bits);
+    const float inv = inversesqrt(tot / float(C) + eps);
+
+    const uint nblocks = C >> 5;
+    const uint upper_half = (gl_SubgroupInvocationID >= 32u) ? 1u : 0u;
+    const uint lane32 = gl_SubgroupInvocationID & 31u;
+    for (uint j0 = 0; j0 < C; j0 += 256u) {
+        const uint j = j0 + tid;
+        const bool ok = j < C;
+        float yv = 0.0;
+        if (ok) {
+            yv = x[row * C + j] * inv * w[j];
+            if (write_y != 0u) y[row * C + j] = yv;
+        }
+        const float av = ok ? abs(yv) : 0.0;
+        const float m0 = subgroupMax(upper_half == 0u ? av : 0.0);
+        const float m1 = subgroupMax(upper_half == 1u ? av : 0.0);
+        const float amax = (upper_half == 0u) ? m0 : m1;
+        if (ok) {
+            const uint blk = j >> 5;
+            const float d = amax / 127.0f;
+            const float id = d > 0.0f ? 1.0f / d : 0.0f;
+            float q = round(yv * id);
+            q = clamp(q, -127.0f, 127.0f);
+            const uint bid = row * nblocks + blk;
+            if (lane32 == 0u) outb[bid].d = float16_t(d);
+            outb[bid].qs[lane32] = int8_t(int(q));
+        }
+    }
+}

@@ -1,0 +1,12 @@
+#version 450
+// x[i] += scale * y[i] (in place on x)
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Y { float y[]; };
+layout(push_constant, std430) uniform PC { uint count; uint scale_bits; };
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= count) return;
+    x[i] = x[i] + uintBitsToFloat(scale_bits) * y[i];
+}

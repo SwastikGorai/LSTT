@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "style": "verbatim",
+  "language": "en",
+  "recordings": [
+    {
+      "id": "Recording_2",
+      "wav": "recordings/wav16k/Recording_2.wav",
+      "text_ref": "recordings/recordingTests.txt#2"
+    },
+    {
+      "id": "Recording_3",
+      "wav": "recordings/wav16k/Recording_3.wav",
+      "text_ref": "recordings/recordingTests.txt#3"
+    },
+    {
+      "id": "Recording_4",
+      "wav": "recordings/wav16k/Recording_4.wav",
+      "text_ref": "recordings/recordingTests.txt#4"
+    },
+    {
+      "id": "Recording",
+      "wav": "recordings/wav16k/Recording.wav",
+      "text_ref": "recordings/recordingTests.txt#1"
+    }
+  ],
+  "heldout_subset": {
+    "monsoon_en_in": [
+      "00232470_129_57_141_72",
+      "04668653_77_64_86_25",
+      "11843587_178_14_186_15",
+      "17571360_241_65_255_6",
+      "23757260_368_25_372_27",
+      "30107850_158_7_163_62",
+      "35577767_139_17_153_54",
+      "38355670_100_56_112_02",
+      "44029653_63_87_68_16",
+      "49881510_51_51_65_82",
+      "52317827_182_76_196_56",
+      "57940251_679_68_683_07",
+      "61956435_109_02_110_52",
+      "64658688_23_85_28_53",
+      "72066852_0_54_14_1",
+      "75993201_183_81_197_91",
+      "82233245_999_72_1010_07",
+      "88426910_82_86_92_73",
+      "92518571_296_85_305_28",
+      "95532987_86_22_92_76"
+    ],
+    "svarah": [
+      "svarah_00000",
+      "svarah_00334",
+      "svarah_00669",
+      "svarah_01003",
+      "svarah_01338",
+      "svarah_01672",
+      "svarah_02007",
+      "svarah_02341",
+      "svarah_02675",
+      "svarah_03010",
+      "svarah_03344",
+      "svarah_03679",
+      "svarah_04013",
+      "svarah_04347",
+      "svarah_04682",
+      "svarah_05016",
+      "svarah_05351",
+      "svarah_05685",
+      "svarah_06020",
+      "svarah_06354"
+    ]
+  },
+  "timing_ids": ["Recording_2", "Recording_4", "Recording"]
+}

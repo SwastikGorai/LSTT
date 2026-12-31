@@ -1,0 +1,179 @@
+namespace lstt.engine
+
+pub const CUSTOM_MAX_SECONDS: f64 = 35.0
+
+@derive(std.Json) pub struct EngineReady {
+    pub ready: bool = false
+    pub device: str = ""
+}
+
+@derive(std.Json) pub struct EngineReply {
+    pub ok: bool = false
+    pub text: str = ""
+    pub error: str = ""
+    pub aborted: bool = false
+    pub mel_ms: f64 = 0.0
+    pub encode_ms: f64 = 0.0
+    pub decode_ms: f64 = 0.0
+    pub wall_ms: f64 = 0.0
+}
+
+pub struct EngineFailure { pub message: str }
+@derive(Copy) pub struct EngineAborted {}
+
+@derive(Copy) pub struct Timings {
+    pub mel_ms: f64
+    pub encode_ms: f64
+    pub decode_ms: f64
+    pub wall_ms: f64
+}
+
+pub struct Transcript {
+    pub text: str
+    pub timings: Timings
+}
+
+pub fn decode_ready(line: str) -> Option<EngineReady> {
+    try {
+        .Some(std.json.decode<EngineReady>(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn decode_reply(line: str) -> Option<EngineReply> {
+    try {
+        .Some(std.json.decode<EngineReply>(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub struct EngineClient {
+    priv child: std.sys.IoChild
+    priv buf: std.bytes.Bytes
+    priv start: u64
+    priv model: str
+    priv shaders: str
+    pub device: str
+}
+
+priv fn read_line(mut c: EngineClient) -> Option<str> fails { std.sys.IoError, std.Malformed } {
+    loop {
+        let view = c.buf.view_of()
+        let i = c.start
+        let found: Option<u64> = .None
+        while i < view.len() {
+            if view[i] == 10u8 {
+                found = .Some(i)
+                break
+            }
+            i += 1
+        }
+        let .Some(pos) = found else {
+            let n = c.child.read_stdout_some(mut c.buf)?
+            if n == 0 { return .None }
+            continue
+        }
+        let end = pos
+        if end > c.start && view[end - 1] == 13u8 { end -= 1 }
+        let line = std.text.from_utf8_slice(view[c.start..end])?
+        c.start = pos + 1
+        if c.start >= c.buf.len() {
+            c.buf.clear()
+            c.start = 0
+        }
+        return .Some(line)
+    }
+}
+
+pub fn spawn(exe: str, model: str, shaders: str) -> EngineClient needs { std.sys.Process } fails { EngineFailure } {
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "--model")
+    std.sys.arg(mut cmd, model)
+    std.sys.arg(mut cmd, "--shaders")
+    std.sys.arg(mut cmd, shaders)
+    std.sys.arg(mut cmd, "--serve")
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => fail EngineFailure { message: "could not start engine" },
+    }
+    let c = EngineClient { child, buf: std.bytes.Bytes.new(), start: 0, model: model.clone(), shaders: shaders.clone(), device: "" }
+    let line = read_line(mut c) catch {
+        std.sys.IoError { .. } => {
+            abort_client(move c)
+            fail EngineFailure { message: "engine read failed" }
+        },
+        std.Malformed { .. } => {
+            abort_client(move c)
+            fail EngineFailure { message: "engine output is not UTF-8" }
+        },
+    }
+    let ready = line ?? ""
+    let parsed = decode_ready(ready) ?? EngineReady {}
+    if !parsed.ready {
+        abort_client(move c)
+        fail EngineFailure { message: "engine failed to start" }
+    }
+    c.device = if parsed.device.is_empty() { "GPU" } else { parsed.device.clone() }
+    c
+}
+
+priv fn abort_client(move c: EngineClient) needs { std.sys.Process } {
+    let EngineClient { child, buf: _buf, start: _start, model: _model, shaders: _shaders, device: _device } = move c
+    child.abort()
+}
+
+pub fn transcribe(mut c: EngineClient, style: str, wav_path: str) -> Transcript fails { EngineAborted, EngineFailure } {
+    c.child.write_all("${style}\t${wav_path}\n") catch {
+        std.sys.IoError { .. } => fail EngineFailure { message: "engine pipe closed" },
+    }
+    let line = read_line(mut c) catch {
+        std.sys.IoError { .. } => fail EngineFailure { message: "engine read failed" },
+        std.Malformed { .. } => fail EngineFailure { message: "engine output is not UTF-8" },
+    }
+    let reply = line ?? ""
+    let msg = decode_reply(reply) ?? EngineReply {}
+    if !msg.ok {
+        if msg.aborted { fail EngineAborted {} }
+        if msg.error.is_empty() { fail EngineFailure { message: "engine returned no response" } }
+        fail EngineFailure { message: msg.error.clone() }
+    }
+    Transcript {
+        text: msg.text,
+        timings: Timings {
+            mel_ms: msg.mel_ms,
+            encode_ms: msg.encode_ms,
+            decode_ms: msg.decode_ms,
+            wall_ms: msg.wall_ms,
+        },
+    }
+}
+
+pub fn cancel(mut c: EngineClient) {
+    let _ = c.child.write_all("cancel\n") catch { std.sys.IoError { .. } => () }
+}
+
+pub fn close(move c: EngineClient) needs { std.sys.Process } {
+    let EngineClient { child, buf: _buf, start: _start, model: _model, shaders: _shaders, device: _device } = move c
+    let _ = child.write_all("quit\n") catch { std.sys.IoError { .. } => () }
+    child.close_stdin()
+    try { let _ = child.close()? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Custom Vulkan engine executable and shader directory: source build first, then packaged layout.
+pub fn engine_paths() -> Option<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let root = lstt.config.app_root()
+    let a_exe = std.path.join(root, "engine/build/lstt_engine.exe")
+    let a_shaders = std.path.join(root, "engine/build/shaders")
+    if path_exists(a_exe) && path_exists(a_shaders) { return .Some((a_exe, a_shaders)) }
+    let b_exe = std.path.join(root, "engine/lstt_engine.exe")
+    let b_shaders = std.path.join(root, "engine/shaders")
+    if path_exists(b_exe) && path_exists(b_shaders) { return .Some((b_exe, b_shaders)) }
+    .None
+}

@@ -1,0 +1,21 @@
+#version 450
+// out[t, c] = (t < valid) ? a[t, c] * sigmoid(a[t, C + c]) : 0.  Input layout [T, 2C].
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer In { float in_v[]; };
+layout(std430, binding = 1) writeonly buffer Out { float out_v[]; };
+layout(push_constant, std430) uniform PC { uint M; uint C; uint valid; };
+
+void main() {
+    const uint id = gl_GlobalInvocationID.x;
+    if (id >= M * C) return;
+    const uint m = id / C;
+    const uint j = id % C;
+    if (m >= valid) {
+        out_v[id] = 0.0;
+        return;
+    }
+    const uint base = m * 2u * C;
+    const float a = in_v[base + j];
+    const float b = in_v[base + C + j];
+    out_v[id] = a / (1.0 + exp(-b));
+}

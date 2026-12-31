@@ -1,0 +1,26 @@
+#version 450
+// Encoder conv module tail: depthwise conv1d k=9 (pad 4) + bias + BatchNorm affine + SiLU.
+// in/out [T][D]; w [D][9]; bn = [alpha(D), beta(D)].
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer In { float in_v[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 3) readonly buffer BN { float bn[]; };
+layout(std430, binding = 4) writeonly buffer Out { float out_v[]; };
+layout(push_constant, std430) uniform PC { uint T; uint D; };
+
+void main() {
+    const uint id = gl_GlobalInvocationID.x;
+    const uint total = T * D;
+    if (id >= total) return;
+    const uint ch = id % D;
+    const uint t = id / D;
+    float s = bias[ch];
+    for (int j = 0; j < 9; ++j) {
+        const int tt = int(t) + j - 4;
+        if (tt < 0 || tt >= int(T)) continue;
+        s += in_v[uint(tt) * D + ch] * w[ch * 9u + uint(j)];
+    }
+    const float y = s * bn[ch] + bn[D + ch];
+    out_v[id] = y / (1.0 + exp(-y));
+}

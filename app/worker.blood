@@ -1,0 +1,234 @@
+namespace lstt.worker
+
+pub const CMD_JOB: i32 = 1
+pub const CMD_PREVIEW: i32 = 2
+pub const CMD_RELOAD: i32 = 3
+pub const CMD_STOP: i32 = 4
+
+pub const EV_READY: i32 = 1
+pub const EV_READY_ERROR: i32 = 2
+pub const EV_TRANSCRIPT: i32 = 3
+pub const EV_TRANSCRIBE_ERROR: i32 = 4
+pub const EV_PREVIEW: i32 = 5
+pub const EV_RELOAD_ERROR: i32 = 6
+
+fn push_event(queue: u64, kind: i32, gen: u32, text: str) needs { lstt.win32.Win32 } {
+    lstt.win32.event_push(queue, kind, gen, text)
+}
+
+fn wait_for_model(
+    mut rt: lstt.transcribe.Runtime, queue: u64, exe: str, shaders: str, model_path: str,
+) needs {
+    lstt.win32.Win32, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    std.Unsafe, lstt.transcribe.Abi,
+} {
+    let running = true
+    while running {
+        if !lstt.win32.cmd_has(queue) {
+            std.time.sleep(std.time.millis(8))
+            continue
+        }
+        let .Some(cmd) = lstt.win32.cmd_pop(queue) else { continue }
+        if cmd.kind == CMD_STOP { return }
+        if cmd.kind == CMD_RELOAD {
+            let new_path = if cmd.path.is_empty() { model_path.clone() } else { cmd.path.clone() }
+            if !exe.is_empty() {
+                try {
+                    let c = lstt.engine.spawn(exe, new_path, shaders)?
+                    push_event(queue, EV_READY, 0u32, c.device.clone())
+                    serve(move c, mut rt, queue, exe, shaders, new_path)
+                    return
+                } catch {
+                    lstt.engine.EngineFailure { .. } => {},
+                }
+            }
+            // Custom engine unavailable: use the stock transcribe.cpp runtime.
+            let stock_err = ""
+            let stock = try {
+                lstt.transcribe.prepare(mut rt, new_path)?
+                true
+            } catch {
+                lstt.transcribe.Failure { message } => {
+                    stock_err = message.clone()
+                    false
+                },
+            }
+            if stock {
+                push_event(queue, EV_READY, 0u32, "transcribe.cpp".clone())
+                serve_stock(mut rt, queue, exe, shaders, new_path)
+                return
+            }
+            if !stock_err.is_empty() {
+                push_event(queue, EV_READY_ERROR, 0u32, stock_err)
+            }
+        }
+    }
+}
+
+fn deliver(queue: u64, kind: i32, gen: u32, text: Option<str>) needs { lstt.win32.Win32 } {
+    if text is .Some(t) {
+        if kind == CMD_JOB {
+            push_event(queue, EV_TRANSCRIPT, gen, t)
+        } else {
+            push_event(queue, EV_PREVIEW, gen, t)
+        }
+    }
+}
+
+fn serve(
+    move client: lstt.engine.EngineClient, mut rt: lstt.transcribe.Runtime,
+    queue: u64, exe: str, shaders: str, model_path: str,
+) needs {
+    lstt.win32.Win32, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    std.Unsafe, lstt.transcribe.Abi,
+} {
+    let running = true
+    while running {
+        if !lstt.win32.cmd_has(queue) {
+            std.time.sleep(std.time.millis(8))
+            continue
+        }
+        let .Some(cmd) = lstt.win32.cmd_pop(queue) else { continue }
+        if cmd.kind == CMD_STOP {
+            lstt.engine.close(move client)
+            return
+        }
+        if cmd.kind == CMD_RELOAD {
+            let new_path = if cmd.path.is_empty() { model_path.clone() } else { cmd.path.clone() }
+            if new_path == model_path {
+                push_event(queue, EV_READY, 0u32, client.device.clone())
+                continue
+            }
+            lstt.engine.close(move client)
+            try {
+                let nc = lstt.engine.spawn(exe, new_path, shaders)?
+                push_event(queue, EV_READY, 0u32, nc.device.clone())
+                serve(move nc, mut rt, queue, exe, shaders, new_path)
+                return
+            } catch {
+                lstt.engine.EngineFailure { message } => push_event(queue, EV_RELOAD_ERROR, 0u32, message),
+            }
+            try {
+                let oc = lstt.engine.spawn(exe, model_path, shaders)?
+                push_event(queue, EV_READY, 0u32, oc.device.clone())
+                serve(move oc, mut rt, queue, exe, shaders, model_path)
+                return
+            } catch {
+                lstt.engine.EngineFailure { message } => push_event(queue, EV_READY_ERROR, 0u32, message),
+            }
+            wait_for_model(mut rt, queue, exe, shaders, model_path)
+            return
+        }
+        if cmd.kind == CMD_JOB || cmd.kind == CMD_PREVIEW {
+            let long_clip = lstt.transcribe.wav_duration_s(cmd.path) > lstt.engine.CUSTOM_MAX_SECONDS
+            let text: Option<str> = if long_clip {
+                try {
+                    let t = lstt.transcribe.transcribe_wav(mut rt, model_path, cmd.style, cmd.path)?
+                    .Some(t.text)
+                } catch {
+                    lstt.transcribe.Failure { message } => {
+                        push_event(queue, EV_TRANSCRIBE_ERROR, cmd.gen, message)
+                        .None
+                    },
+                }
+            } else {
+                try {
+                    let t = lstt.engine.transcribe(mut client, cmd.style, cmd.path)?
+                    .Some(t.text)
+                } catch {
+                    lstt.engine.EngineAborted { .. } => .None,
+                    lstt.engine.EngineFailure { message } => {
+                        try {
+                            let t = lstt.transcribe.transcribe_wav(mut rt, model_path, cmd.style, cmd.path)?
+                            .Some(t.text)
+                        } catch {
+                            lstt.transcribe.Failure { message: msg } => {
+                                push_event(queue, EV_TRANSCRIBE_ERROR, cmd.gen, "${message} (fallback: ${msg})".clone())
+                                .None
+                            },
+                        }
+                    },
+                }
+            }
+            let _ = std.sys.Fs.remove(cmd.path) catch {
+                std.sys.IoError { .. } => ()
+            }
+            deliver(queue, cmd.kind, cmd.gen, text)
+        }
+    }
+    lstt.engine.close(move client)
+}
+
+/// Stock transcribe.cpp only (used when the custom Vulkan engine cannot run the model).
+fn serve_stock(
+    mut rt: lstt.transcribe.Runtime, queue: u64, exe: str, shaders: str, model_path: str,
+) needs {
+    lstt.win32.Win32, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    std.Unsafe, lstt.transcribe.Abi,
+} {
+    let running = true
+    while running {
+        if !lstt.win32.cmd_has(queue) {
+            std.time.sleep(std.time.millis(8))
+            continue
+        }
+        let .Some(cmd) = lstt.win32.cmd_pop(queue) else { continue }
+        if cmd.kind == CMD_STOP { return }
+        if cmd.kind == CMD_RELOAD {
+            let new_path = if cmd.path.is_empty() { model_path.clone() } else { cmd.path.clone() }
+            lstt.transcribe.close_model(mut rt)
+            if !exe.is_empty() {
+                try {
+                    let c = lstt.engine.spawn(exe, new_path, shaders)?
+                    push_event(queue, EV_READY, 0u32, c.device.clone())
+                    serve(move c, mut rt, queue, exe, shaders, new_path)
+                    return
+                } catch {
+                    lstt.engine.EngineFailure { .. } => {},
+                }
+            }
+            let ok = try {
+                lstt.transcribe.prepare(mut rt, new_path)?
+                true
+            } catch {
+                lstt.transcribe.Failure { message } => {
+                    push_event(queue, EV_READY_ERROR, 0u32, message)
+                    false
+                },
+            }
+            if ok {
+                push_event(queue, EV_READY, 0u32, "transcribe.cpp".clone())
+            }
+            continue
+        }
+        if cmd.kind == CMD_JOB || cmd.kind == CMD_PREVIEW {
+            let text: Option<str> = try {
+                let t = lstt.transcribe.transcribe_wav(mut rt, model_path, cmd.style, cmd.path)?
+                .Some(t.text)
+            } catch {
+                lstt.transcribe.Failure { message } => {
+                    push_event(queue, EV_TRANSCRIBE_ERROR, cmd.gen, message)
+                    .None
+                },
+            }
+            let _ = std.sys.Fs.remove(cmd.path) catch {
+                std.sys.IoError { .. } => ()
+            }
+            deliver(queue, cmd.kind, cmd.gen, text)
+        }
+    }
+}
+
+/// Background loop owning the engine subprocess; communicates with the UI through the shared queue box.
+pub fn run(queue: u64) needs {
+    lstt.win32.Win32, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    std.Unsafe, lstt.transcribe.Abi,
+} {
+    let .Some(paths) = lstt.win32.worker_get_paths(queue) else {
+        push_event(queue, EV_READY_ERROR, 0u32, "engine paths were not configured")
+        return
+    }
+    let (exe, shaders, native_dir) = paths
+    let rt = lstt.transcribe.new(native_dir)
+    wait_for_model(mut rt, queue, exe, shaders, "")
+}

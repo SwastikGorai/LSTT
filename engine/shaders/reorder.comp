@@ -1,0 +1,16 @@
+#version 450
+// Flatten subsampling output [T][F][C] -> [T][C*F] with k = c*F + f (channel-major, then freq).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer In { float in_v[]; };
+layout(std430, binding = 1) writeonly buffer Out { float out_v[]; };
+layout(push_constant, std430) uniform PC { uint T; uint F; uint C; };
+
+void main() {
+    const uint id = gl_GlobalInvocationID.x;
+    const uint total = T * F * C;
+    if (id >= total) return;
+    const uint c = id % C;
+    const uint f = (id / C) % F;
+    const uint t = id / (C * F);
+    out_v[t * (C * F) + c * F + f] = in_v[id];
+}

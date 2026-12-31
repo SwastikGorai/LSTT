@@ -1,0 +1,154 @@
+#version 450
+// C[M,N] = A[M,K] (Q8_0 blocks) x W[N,K]^T (Q8_0 blocks) + optional bias[N].
+// Integer 4x8 dot product (dotPacked4x8EXT) per 32-element block, f32 scale accumulate.
+// 64x64 tile per workgroup (16x16 threads, 4x4/thread), K-tile = 64 (two blocks per load/barrier).
+// Strided thread tile (ty + i*16, tx + j*16) and padded shared rows (17 words) avoid bank
+// conflicts on sB across tx. Encoder K is always a multiple of 64 (768, 2304, 4096).
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : enable
+
+struct block_q8_0_p16 {
+    float16_t d;
+    int16_t qs[16];
+};
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer A { block_q8_0_p16 a[]; };
+layout(std430, binding = 1) readonly buffer W { block_q8_0_p16 wt[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
+layout(push_constant, std430) uniform PC { uint M; uint N; uint K; uint has_bias; };
+
+shared int sA[64][17];
+shared int sB[64][17];
+shared float sAd[64][2];
+shared float sBd[64][2];
+
+int pack_word(int16_t lo, int16_t hi) {
+    const uint u = (uint(int(lo)) & 0xFFFFu) | ((uint(int(hi)) & 0xFFFFu) << 16);
+    return int(u);
+}
+
+void main() {
+    const uint tx = gl_LocalInvocationID.x;
+    const uint ty = gl_LocalInvocationID.y;
+    const uint tid = ty * 16u + tx;
+    const uint wgN = gl_WorkGroupID.x * 64u;
+    const uint wgM = gl_WorkGroupID.y * 64u;
+    const uint nblocks = K >> 5;
+
+    float acc[4][4];
+    [[unroll]] for (int i = 0; i < 4; ++i)
+        [[unroll]] for (int j = 0; j < 4; ++j)
+            acc[i][j] = 0.0;
+
+    const uint r = tid / 4u;
+    const uint p = tid & 3u;
+    const uint w = p * 2u;
+    const uint q = p * 4u;
+    const uint gm = wgM + r;
+    const uint gn = wgN + r;
+
+    for (uint blk = 0; blk < nblocks; blk += 2u) {
+        if (gm < M) {
+            const block_q8_0_p16 a0 = a[gm * nblocks + blk];
+            const block_q8_0_p16 a1 = a[gm * nblocks + blk + 1u];
+            sA[r][w] = pack_word(a0.qs[q], a0.qs[q + 1u]);
+            sA[r][w + 1u] = pack_word(a0.qs[q + 2u], a0.qs[q + 3u]);
+            sA[r][8u + w] = pack_word(a1.qs[q], a1.qs[q + 1u]);
+            sA[r][8u + w + 1u] = pack_word(a1.qs[q + 2u], a1.qs[q + 3u]);
+            if (p == 0u) {
+                sAd[r][0] = float(a0.d);
+                sAd[r][1] = float(a1.d);
+            }
+        } else {
+            sA[r][w] = 0;
+            sA[r][w + 1u] = 0;
+            sA[r][8u + w] = 0;
+            sA[r][8u + w + 1u] = 0;
+            if (p == 0u) {
+                sAd[r][0] = 0.0;
+                sAd[r][1] = 0.0;
+            }
+        }
+        if (gn < N) {
+            const block_q8_0_p16 b0 = wt[gn * nblocks + blk];
+            const block_q8_0_p16 b1 = wt[gn * nblocks + blk + 1u];
+            sB[r][w] = pack_word(b0.qs[q], b0.qs[q + 1u]);
+            sB[r][w + 1u] = pack_word(b0.qs[q + 2u], b0.qs[q + 3u]);
+            sB[r][8u + w] = pack_word(b1.qs[q], b1.qs[q + 1u]);
+            sB[r][8u + w + 1u] = pack_word(b1.qs[q + 2u], b1.qs[q + 3u]);
+            if (p == 0u) {
+                sBd[r][0] = float(b0.d);
+                sBd[r][1] = float(b1.d);
+            }
+        } else {
+            sB[r][w] = 0;
+            sB[r][w + 1u] = 0;
+            sB[r][8u + w] = 0;
+            sB[r][8u + w + 1u] = 0;
+            if (p == 0u) {
+                sBd[r][0] = 0.0;
+                sBd[r][1] = 0.0;
+            }
+        }
+        barrier();
+
+        [[unroll]] for (uint bi = 0u; bi < 2u; ++bi) {
+            int it[4][4];
+            [[unroll]] for (int i = 0; i < 4; ++i)
+                [[unroll]] for (int j = 0; j < 4; ++j)
+                    it[i][j] = 0;
+            [[unroll]] for (uint kg = 0; kg < 8u; ++kg) {
+                const uint kw = bi * 8u + kg;
+                const int a0 = sA[ty + 0u][kw];
+                const int a1 = sA[ty + 16u][kw];
+                const int a2 = sA[ty + 32u][kw];
+                const int a3 = sA[ty + 48u][kw];
+                const int b0 = sB[tx + 0u][kw];
+                const int b1 = sB[tx + 16u][kw];
+                const int b2 = sB[tx + 32u][kw];
+                const int b3 = sB[tx + 48u][kw];
+                it[0][0] += dotPacked4x8EXT(a0, b0);
+                it[0][1] += dotPacked4x8EXT(a0, b1);
+                it[0][2] += dotPacked4x8EXT(a0, b2);
+                it[0][3] += dotPacked4x8EXT(a0, b3);
+                it[1][0] += dotPacked4x8EXT(a1, b0);
+                it[1][1] += dotPacked4x8EXT(a1, b1);
+                it[1][2] += dotPacked4x8EXT(a1, b2);
+                it[1][3] += dotPacked4x8EXT(a1, b3);
+                it[2][0] += dotPacked4x8EXT(a2, b0);
+                it[2][1] += dotPacked4x8EXT(a2, b1);
+                it[2][2] += dotPacked4x8EXT(a2, b2);
+                it[2][3] += dotPacked4x8EXT(a2, b3);
+                it[3][0] += dotPacked4x8EXT(a3, b0);
+                it[3][1] += dotPacked4x8EXT(a3, b1);
+                it[3][2] += dotPacked4x8EXT(a3, b2);
+                it[3][3] += dotPacked4x8EXT(a3, b3);
+            }
+            [[unroll]] for (uint i = 0; i < 4u; ++i) {
+                [[unroll]] for (uint j = 0; j < 4u; ++j) {
+                    acc[i][j] += float(it[i][j]) * sAd[ty + i * 16u][bi] * sBd[tx + j * 16u][bi];
+                }
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint i = 0; i < 4u; ++i) {
+        const uint m = wgM + ty + i * 16u;
+        if (m < M) {
+            [[unroll]] for (uint j = 0; j < 4u; ++j) {
+                const uint n = wgN + tx + j * 16u;
+                if (n < N) {
+                    float v = acc[i][j];
+                    if (has_bias != 0u) v += bias[n];
+                    c[m * N + n] = v;
+                }
+            }
+        }
+    }
+}

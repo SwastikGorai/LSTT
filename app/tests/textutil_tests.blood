@@ -1,0 +1,101 @@
+namespace lstt.textutil
+
+fn filled_i16(n: u64, value: i16) -> Vec<i16> {
+    let v = Vec.with_capacity<i16>(n)
+    for _ in 0..n { v.push(value) }
+    v
+}
+
+test "gate skips digital silence and short clips" {
+    let sr: u64 = 16000
+    let silence = filled_i16(sr * 2, 0i16)
+    assert frame_rms_dbfs(silence.view_of(), sr, 20.0) < -150.0
+    let d = gate_decision(silence.view_of(), true, -60.0, 0.25, sr)
+    assert !d.ok && d.reason == "silent"
+
+    let short = filled_i16(1600, 6554i16)
+    let d2 = gate_decision(short.view_of(), true, -60.0, 0.25, sr)
+    assert !d2.ok && d2.reason == "too_short"
+
+    let empty: Vec<i16> = Vec.new()
+    let d3 = gate_decision(empty.view_of(), true, -60.0, 0.25, sr)
+    assert !d3.ok && d3.reason == "empty"
+}
+
+test "gate passes speech-like level and disabled gate" {
+    let sr: u64 = 16000
+    let speech = filled_i16(sr, 3277i16)
+    assert frame_rms_dbfs(speech.view_of(), sr, 20.0) > -25.0
+    let d = gate_decision(speech.view_of(), true, -60.0, 0.25, sr)
+    assert d.ok && d.reason == "ok"
+    let quiet = filled_i16(sr, 3i16)
+    let dq = gate_decision(quiet.view_of(), true, -60.0, 0.25, sr)
+    assert !dq.ok && dq.reason == "silent"
+    let dq2 = gate_decision(quiet.view_of(), false, -60.0, 0.25, sr)
+    assert dq2.ok && dq2.reason == "ok"
+}
+
+test "gate uses loudest 20ms frame" {
+    let sr: u64 = 16000
+    let pcm = filled_i16(sr, 0i16)
+    let i: u64 = 0
+    while i < 320u64 {
+        pcm[8000u64 + i] = 6554i16
+        i += 1
+    }
+    let d = gate_decision(pcm.view_of(), true, -60.0, 0.25, sr)
+    assert d.ok
+}
+
+test "repetition guard collapses measured hallucination" {
+    let loop_text = "And then we have ${std.text.join(filled_str(10, "the"), ", ")}."
+    assert strip_repetition_loop(loop_text, 8, 3) == "And then we have the,"
+    let no_times = "no no no no no no no no no no problem"
+    assert strip_repetition_loop(no_times, 8, 3) == "no problem"
+}
+
+fn filled_str(n: u64, s: str) -> Vec<str> {
+    let v = Vec.with_capacity<str>(n)
+    for _ in 0..n { v.push(s.clone()) }
+    v
+}
+
+test "repetition guard leaves normal text untouched" {
+    let samples = [
+        "Run the Docker build with Vulkan enabled.",
+        "We should double check the 45,000 rupees threshold and merge the pull request.",
+        "No, no, no — that is not what I meant.",
+        "very very very important",
+        "",
+    ]
+    for text in samples {
+        assert strip_repetition_loop(text, 8, 3) == text
+    }
+}
+
+test "paragraph split" {
+    assert split_paragraphs("").is_empty()
+    assert split_paragraphs("  \n\n  ").is_empty()
+    let long_para = "First sentence. Second sentence. First sentence. Second sentence. "
+    let sp = split_paragraphs(long_para)
+    assert sp.len() == 1 && sp[0] == long_para.trim()
+
+    let a = split_paragraphs("A.\nB.")
+    assert a.len() == 2 && a[0] == "A." && a[1] == "B."
+    let b = split_paragraphs("A.\n\nB.\n  \nC.")
+    assert b.len() == 3 && b[0] == "A." && b[1] == "B." && b[2] == "C."
+    let c = split_paragraphs("  hello   world  \n\tsecond   paragraph ")
+    assert c.len() == 2 && c[0] == "hello world" && c[1] == "second paragraph"
+}
+
+test "wav header is standard 44-byte PCM" {
+    let samples = [1i16, -1i16, 1000i16, -1000i16]
+    let wav = pcm16_wav_bytes(samples, 16000)
+    assert wav.len() == 44 + 8
+    assert wav[0] == 82u8 && wav[1] == 73u8 && wav[2] == 70u8 && wav[3] == 70u8
+    assert wav[8] == 87u8 && wav[9] == 65u8 && wav[10] == 86u8 && wav[11] == 69u8
+    assert wav[24] == 128u8 && wav[25] == 62u8
+    assert wav[40] == 8u8
+    assert wav[44] == 1u8 && wav[45] == 0u8
+    assert wav[46] == 255u8 && wav[47] == 255u8
+}

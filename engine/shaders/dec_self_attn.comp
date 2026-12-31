@@ -1,0 +1,67 @@
+#version 450
+// Decoder causal GQA self-attention for one token (pos = params[1]): one workgroup (128 = hd) per q head.
+// Q [H*128] vec4; Kc [Hkv*cap*128] vec4; Vc/O [*128] scalar; attends to keys 0..pos.
+// subgroup max/sum reductions (2 barriers total instead of two 7-level shared trees); the softmax
+// weights stay unnormalized and the 1/sum factor is applied to the output.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Q { vec4 q4[]; };
+layout(std430, binding = 1) readonly buffer Kc { vec4 kc4[]; };
+layout(std430, binding = 2) readonly buffer Vc { float vc[]; };
+layout(std430, binding = 3) writeonly buffer O { float o[]; };
+layout(std430, binding = 4) readonly buffer Params { int params[]; };
+layout(push_constant, std430) uniform PC { uint H; uint Hkv; uint pos_unused; uint cap; uint scale_bits; };
+
+shared float scores[512];
+shared float redM[8];
+shared float redS[8];
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint kvh = h / (H / Hkv);
+    const uint pos = uint(params[1]);
+    const float scale = uintBitsToFloat(scale_bits);
+    const uint nkeys = pos + 1u;
+    const uint qbase4 = h * 32u;
+
+    float lmax = -3.402823466e38;
+    for (uint tk = tid; tk < nkeys; tk += 128u) {
+        const uint kbase4 = (kvh * cap + tk) * 32u;
+        vec4 a = vec4(0.0);
+        for (uint j = 0; j < 32u; ++j) a = fma(q4[qbase4 + j], kc4[kbase4 + j], a);
+        const float s = ((a.x + a.y) + (a.z + a.w)) * scale;
+        scores[tk] = s;
+        lmax = max(lmax, s);
+    }
+    const float smax = subgroupMax(lmax);
+    if (gl_SubgroupInvocationID == 0u) redM[gl_SubgroupID] = smax;
+    barrier();
+    float mx = -3.402823466e38;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) mx = max(mx, redM[i]);
+
+    float lsum = 0.0;
+    for (uint tk = tid; tk < nkeys; tk += 128u) {
+        const float e = exp(scores[tk] - mx);
+        scores[tk] = e;
+        lsum += e;
+    }
+    const float ssum = subgroupAdd(lsum);
+    if (gl_SubgroupInvocationID == 0u) redS[gl_SubgroupID] = ssum;
+    barrier();
+    float sum = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) sum += redS[i];
+    const float inv = 1.0 / sum;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    uint tk = 0;
+    for (; tk + 3u < nkeys; tk += 4u) {
+        a0 += scores[tk] * vc[(kvh * cap + tk) * 128u + tid];
+        a1 += scores[tk + 1u] * vc[(kvh * cap + tk + 1u) * 128u + tid];
+        a2 += scores[tk + 2u] * vc[(kvh * cap + tk + 2u) * 128u + tid];
+        a3 += scores[tk + 3u] * vc[(kvh * cap + tk + 3u) * 128u + tid];
+    }
+    for (; tk < nkeys; ++tk) a0 += scores[tk] * vc[(kvh * cap + tk) * 128u + tid];
+    o[h * 128u + tid] = ((a0 + a1) + (a2 + a3)) * inv;
+}

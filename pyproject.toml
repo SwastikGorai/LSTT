@@ -1,0 +1,38 @@
+[project]
+name = "lstt"
+version = "0.1.0"
+description = "Local push-to-talk dictation for Windows with Cohere Transcribe 2.0 Nano on Vulkan"
+readme = "README.md"
+license = "MIT"
+authors = [
+    { name = "Swastik Gorai", email = "swastikgorai@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "numpy>=2.5.5",
+    "pillow>=13.0.0",
+    "pynput>=1.8.2",
+    "pystray>=0.19.5",
+    "sounddevice>=0.5.6",
+    "transcribe-cpp>=0.6.0",
+]
+
+[project.scripts]
+lstt = "lstt:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.22.3",
+    "ruff>=0.17.8",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

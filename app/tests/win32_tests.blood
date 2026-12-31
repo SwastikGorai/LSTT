@@ -1,0 +1,42 @@
+namespace lstt.win32
+
+test "clipboard roundtrip restores the original clipboard" {
+    provide { Win32 } {
+        let .Some(orig) = clipboard_snapshot() else { return }
+        if orig.has_other { return }
+        if orig.text is .None && !orig.empty { return }
+        let expected = orig.text.clone()
+        let was_empty = orig.empty
+        assert clipboard_set_text("hello lstt")
+        let .Some(a) = clipboard_snapshot() else { return }
+        assert a.text == .Some("hello lstt")
+        assert clipboard_set_text("other")
+        assert clipboard_restore(orig)
+        let .Some(b) = clipboard_snapshot() else { return }
+        match expected {
+            .Some(t) => assert b.text == .Some(t),
+            .None => {
+                if was_empty { assert b.empty }
+            },
+        }
+    }
+}
+
+test "audio devices enumerate without error" {
+    provide { Win32 } {
+        let n = Win32.wave_in_get_num_devs()
+        assert n >= 0u32
+        let devices = lstt.audio.list_input_devices()
+        assert devices.len() <= n.to_u64()
+    }
+}
+
+test "Win32 ABI struct sizes" {
+    assert std.mem.size_of<InputKeyboard>() == 40u64
+    assert std.mem.size_of<KbdLlHookStruct>() == 24u64
+    assert std.mem.size_of<MsLlHookStruct>() == 32u64
+    assert std.mem.size_of<Msg>() == 48u64
+    assert std.mem.size_of<StartupInfo>() == 104u64
+    assert std.mem.size_of<WaveHdr>() == 48u64
+    assert std.mem.size_of<WaveInCapsW>() == 80u64
+}

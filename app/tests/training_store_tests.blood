@@ -1,0 +1,65 @@
+namespace lstt.training_store
+
+test "save list delete roundtrip" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("lstt-store")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        std.sys.Env.Test.set("LSTT_TRAINING_DIR", root)
+        let samples = [100i16, -100i16, 200i16, -200i16]
+        let pair = save_pair(samples, "  hello world  ", "", "verbatim", "model.gguf", "", "scratchpad") catch {
+            StoreError { .. } => fail StoreError { message: "save failed" },
+        }
+        assert pair.text == "hello world"
+        assert pair.model_text == ""
+        assert pair.style == "verbatim"
+        assert pair.source == "scratchpad"
+        assert pair.id.contains("-")
+        assert std.sys.Fs.exists(pair.wav) catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists(pair.meta) catch { std.sys.IoError { .. } => false }
+
+        let listed = list_pairs()
+        assert listed.len() == 1 && listed[0].id == pair.id && listed[0].text == "hello world"
+
+        // corrupt metadata and missing wav are skipped
+        let bad = std.path.join(clips_dir(), "bad.json")
+        std.sys.Fs.write(bad, std.bytes.of_str("{nope"))?
+        let text_only = std.path.join(clips_dir(), "textonly.json")
+        std.sys.Fs.write(text_only, std.bytes.of_str("{\"schema\":1,\"text\":\"x\",\"model_text\":\"\"}"))?
+        assert list_pairs().len() == 1
+
+        assert delete_pair(pair.id)
+        assert list_pairs().len() == 0
+        assert !delete_pair(pair.id)
+        assert !delete_pair("../escape")
+    }
+}
+
+test "empty corrected text is rejected" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("lstt-store2")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        std.sys.Env.Test.set("LSTT_TRAINING_DIR", std.r#test.TempDir.path(td))
+        let samples = [1i16, 2i16, 3i16]
+        let failed = try {
+            let _ = save_pair(samples, "   ", "", "verbatim", "m.gguf", "", "scratchpad")?
+            false
+        } catch {
+            StoreError { .. } => true,
+        }
+        assert failed
+        assert list_pairs().len() == 0
+    }
+}
+
+test "milestone and trainable clip range" {
+    assert !should_offer_milestone(15u64, false, MILESTONE_CLIPS)
+    assert should_offer_milestone(16u64, false, MILESTONE_CLIPS)
+    assert !should_offer_milestone(16u64, true, MILESTONE_CLIPS)
+    assert !should_offer_milestone(17u64, true, MILESTONE_CLIPS)
+    assert is_trainable_clip_seconds(0.25, MIN_RECORD_SECONDS, MAX_RECORD_SECONDS)
+    assert is_trainable_clip_seconds(29.9, MIN_RECORD_SECONDS, MAX_RECORD_SECONDS)
+    assert is_trainable_clip_seconds(30.0, MIN_RECORD_SECONDS, MAX_RECORD_SECONDS)
+    assert !is_trainable_clip_seconds(30.01, MIN_RECORD_SECONDS, MAX_RECORD_SECONDS)
+    assert !is_trainable_clip_seconds(0.24, MIN_RECORD_SECONDS, MAX_RECORD_SECONDS)
+}

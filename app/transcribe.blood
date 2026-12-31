@@ -1,0 +1,347 @@
+namespace lstt.transcribe
+
+pub struct Failure { pub message: str }
+
+pub struct Transcript {
+    pub text: str,
+    pub mel_ms: f64,
+    pub encode_ms: f64,
+    pub decode_ms: f64,
+    pub wall_ms: f64,
+}
+
+@derive(Copy) @repr(C) pub struct LoadParams {
+    pub struct_size: u64 = 0,
+    pub backend: i32 = 0,
+    pub pad0: i32 = 0,
+    pub device: u64 = 0,
+    pub no_mmap: u8 = 0,
+    pub metadata_only: u8 = 0,
+    pub pad1: [u8; 6] = [0u8; 6],
+}
+
+@derive(Copy) @repr(C) pub struct SessionParams {
+    pub struct_size: u64 = 0,
+    pub n_threads: i32 = 0,
+    pub kv_type: i32 = 0,
+    pub n_ctx: i32 = 0,
+    pub pad0: i32 = 0,
+}
+
+@derive(Copy) @repr(C) pub struct RunParams {
+    pub struct_size: u64 = 0,
+    pub task: i32 = 0,
+    pub timestamps: i32 = 0,
+    pub pnc: i32 = 0,
+    pub itn: i32 = 0,
+    pub diarize: i32 = 0,
+    pub pad0: i32 = 0,
+    pub language: u64 = 0,
+    pub target_language: u64 = 0,
+    pub keep_special_tags: u8 = 0,
+    pub pad1: [u8; 7] = [0u8; 7],
+    pub family: u64 = 0,
+    pub spec_k_drafts: i32 = 0,
+    pub pad2: i32 = 0,
+    pub vocabulary: u64 = 0,
+    pub n_vocabulary: i32 = 0,
+    pub pad3: i32 = 0,
+    pub prompt: u64 = 0,
+    pub prefix: u64 = 0,
+    pub transcript_style: i32 = 0,
+    pub pad4: i32 = 0,
+}
+
+@derive(Copy) @repr(C) pub struct Timings {
+    pub struct_size: u64 = 0,
+    pub load_ms: f32 = 0.0,
+    pub mel_ms: f32 = 0.0,
+    pub encode_ms: f32 = 0.0,
+    pub decode_ms: f32 = 0.0,
+}
+
+shareable extern service Abi {
+    @indirect fn init_backends(fp: u64, @ptr dir: [u8]) -> i32
+    @indirect fn status_string(fp: u64, status: i32) -> u64
+    @indirect fn abi_struct_size(fp: u64, id: i32) -> u64
+    @indirect fn load_params_init(fp: u64, mut p: LoadParams)
+    @indirect fn session_params_init(fp: u64, mut p: SessionParams)
+    @indirect fn open(fp: u64, @ptr path: [u8], params: LoadParams, session_params: SessionParams, mut handle: u64) -> i32
+    @indirect fn run_params_init(fp: u64, mut p: RunParams)
+    @indirect fn run(fp: u64, session: u64, @ptr pcm: [f32], n_samples: i32, params: RunParams) -> i32
+    @indirect fn full_text(fp: u64, session: u64) -> u64
+    @indirect fn timings_init(fp: u64, mut t: Timings)
+    @indirect fn get_timings(fp: u64, session: u64, mut t: Timings) -> i32
+    @indirect fn close(fp: u64, session: u64)
+}
+
+pub struct Runtime {
+    pub lib: u64,
+    pub session: u64,
+    pub model: str,
+    priv native_dir: str,
+    priv p_init_backends: u64,
+    priv p_status: u64,
+    priv p_abi_size: u64,
+    priv p_load_init: u64,
+    priv p_session_init: u64,
+    priv p_open: u64,
+    priv p_run_init: u64,
+    priv p_run: u64,
+    priv p_full_text: u64,
+    priv p_timings_init: u64,
+    priv p_get_timings: u64,
+    priv p_close: u64,
+}
+
+pub fn new(native_dir: str) -> Runtime {
+    Runtime {
+        lib: 0u64,
+        session: 0u64,
+        model: "",
+        native_dir: native_dir.clone(),
+        p_init_backends: 0u64,
+        p_status: 0u64,
+        p_abi_size: 0u64,
+        p_load_init: 0u64,
+        p_session_init: 0u64,
+        p_open: 0u64,
+        p_run_init: 0u64,
+        p_run: 0u64,
+        p_full_text: 0u64,
+        p_timings_init: 0u64,
+        p_get_timings: 0u64,
+        p_close: 0u64,
+    }
+}
+
+/// Duration of the WAV files written by `lstt.textutil.pcm16_wav_bytes` (44-byte header, 16 kHz mono i16).
+pub fn wav_duration_s(path: str) -> f64 needs { lstt.win32.Win32 } {
+    let size = lstt.win32.file_size(path)
+    if size <= 44i64 { return 0.0 }
+    ((size - 44i64) / 2i64).to_f64() / 16000.0
+}
+
+fn utf8_z(s: str) -> Vec<u8> {
+    let v = std.bytes.of_str(s)
+    v.push(0u8)
+    v
+}
+
+priv struct PcmInfo {
+    pub off: u64,
+    pub samples: u64,
+}
+
+/// 16 kHz mono 16-bit PCM data slice in a RIFF/WAVE file.
+pub fn wav_pcm16(raw: [u8]) -> Option<PcmInfo> {
+    if raw.len() < 12u64 { return .None }
+    if std.bytes.load_u32_le(raw, 0u64) != 0x46464952u32 { return .None }
+    if std.bytes.load_u32_le(raw, 8u64) != 0x45564157u32 { return .None }
+    let off = 12u64
+    let fmt_ok = false
+    let found = false
+    let data_off = 0u64
+    let data_size = 0u64
+    while off + 8u64 <= raw.len() {
+        let id = std.bytes.load_u32_le(raw, off)
+        let size = std.bytes.load_u32_le(raw, off + 4u64).to_u64()
+        let body = off + 8u64
+        if body > raw.len() { break }
+        let avail = raw.len() - body
+        if id == 0x20746D66u32 && size >= 16u64 && size <= avail {
+            let tag = std.bytes.load_u16_le(raw, body)
+            let channels = std.bytes.load_u16_le(raw, body + 2u64)
+            let rate = std.bytes.load_u32_le(raw, body + 4u64)
+            let bits = std.bytes.load_u16_le(raw, body + 14u64)
+            if tag != 1u16 || channels != 1u16 || rate != 16000u32 || bits != 16u16 { return .None }
+            fmt_ok = true
+        } else if id == 0x61746164u32 {
+            found = true
+            data_off = body
+            data_size = if size <= avail { size } else { avail }
+            break
+        }
+        if size > avail { break }
+        off = body + size + (size & 1u64)
+    }
+    if !fmt_ok || !found { return .None }
+    .Some(PcmInfo { off: data_off, samples: data_size / 2u64 })
+}
+
+fn read_cstr(ptr: u64) -> str needs { std.Unsafe } {
+    if ptr == 0u64 { return "" }
+    let p = std.ffi.MutPtr.from_raw<u8>(ptr)
+    let out = Vec.with_capacity<u8>(32u64)
+    let i: u64 = 0
+    while true {
+        let b = p.read_at(i)
+        if b == 0u8 { break }
+        out.push(b)
+        i += 1u64
+    }
+    std.text.from_utf8_slice(out.view_of()) catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+fn ensure_loaded(mut rt: Runtime) needs { lstt.win32.Win32, Abi, std.Unsafe }
+    fails { Failure } {
+    if rt.lib != 0u64 { return }
+    let dir = rt.native_dir.clone()
+    let dll = std.path.join(dir, "transcribe.dll")
+    if lstt.win32.file_size(dll) < 0i64 {
+        fail Failure { message: "transcribe.cpp runtime not found (${dll})" }
+    }
+    let lib = lstt.win32.library_load(dll)
+    if lib == 0u64 {
+        fail Failure { message: "could not load transcribe.dll" }
+    }
+    rt.p_init_backends = lstt.win32.library_symbol(lib, "transcribe_init_backends")
+    rt.p_status = lstt.win32.library_symbol(lib, "transcribe_status_string")
+    rt.p_abi_size = lstt.win32.library_symbol(lib, "transcribe_abi_struct_size")
+    rt.p_load_init = lstt.win32.library_symbol(lib, "transcribe_model_load_params_init")
+    rt.p_session_init = lstt.win32.library_symbol(lib, "transcribe_session_params_init")
+    rt.p_open = lstt.win32.library_symbol(lib, "transcribe_open")
+    rt.p_run_init = lstt.win32.library_symbol(lib, "transcribe_run_params_init")
+    rt.p_run = lstt.win32.library_symbol(lib, "transcribe_run")
+    rt.p_full_text = lstt.win32.library_symbol(lib, "transcribe_full_text")
+    rt.p_timings_init = lstt.win32.library_symbol(lib, "transcribe_timings_init")
+    rt.p_get_timings = lstt.win32.library_symbol(lib, "transcribe_get_timings")
+    rt.p_close = lstt.win32.library_symbol(lib, "transcribe_close")
+    if rt.p_init_backends == 0 || rt.p_status == 0 || rt.p_abi_size == 0
+        || rt.p_load_init == 0 || rt.p_session_init == 0 || rt.p_open == 0
+        || rt.p_run_init == 0 || rt.p_run == 0 || rt.p_full_text == 0
+        || rt.p_timings_init == 0 || rt.p_get_timings == 0 || rt.p_close == 0 {
+        lstt.win32.library_free(lib)
+        fail Failure { message: "transcribe.dll is missing required symbols" }
+    }
+    let abi_ok = Abi.abi_struct_size(rt.p_abi_size, 0i32) == 32u64
+        && Abi.abi_struct_size(rt.p_abi_size, 1i32) == 24u64
+        && Abi.abi_struct_size(rt.p_abi_size, 2i32) == 112u64
+        && Abi.abi_struct_size(rt.p_abi_size, 5i32) == 24u64
+    if !abi_ok {
+        lstt.win32.library_free(lib)
+        fail Failure { message: "transcribe.dll ABI does not match this build" }
+    }
+    // Backend modules are loaded by name relative to this directory; use native separators.
+    let dir_win = std.text.replace_ascii_byte(dir, 47u8, 92u8)
+    let dir_z = utf8_z(dir_win)
+    let st = Abi.init_backends(rt.p_init_backends, dir_z.view_of())
+    if st != 0i32 {
+        let msg = read_cstr(Abi.status_string(rt.p_status, st))
+        lstt.win32.library_free(lib)
+        fail Failure { message: "transcribe.cpp backend initialization failed: ${msg}" }
+    }
+    rt.lib = lib
+}
+
+fn status_msg(rt: Runtime, status: i32) -> str needs { Abi, std.Unsafe } {
+    let s = read_cstr(Abi.status_string(rt.p_status, status))
+    if s.is_empty() { "transcribe.cpp failed (code ${status})" } else { "transcribe.cpp failed: ${s}" }
+}
+
+fn ensure_model(mut rt: Runtime, model_path: str) needs { lstt.win32.Win32, Abi, std.Unsafe }
+    fails { Failure } {
+    ensure_loaded(mut rt)?
+    if rt.session != 0u64 && rt.model == model_path { return }
+    if rt.session != 0u64 {
+        Abi.close(rt.p_close, rt.session)
+        rt.session = 0u64
+        rt.model = ""
+    }
+    if lstt.win32.file_size(model_path) < 0i64 {
+        fail Failure { message: "model file not found: ${model_path}" }
+    }
+    let path_z = utf8_z(model_path)
+    let lp = LoadParams {}
+    Abi.load_params_init(rt.p_load_init, mut lp)
+    let sp = SessionParams {}
+    Abi.session_params_init(rt.p_session_init, mut sp)
+    let handle = 0u64
+    let st = Abi.open(rt.p_open, path_z.view_of(), lp, sp, mut handle)
+    if st != 0i32 || handle == 0u64 {
+        fail Failure { message: status_msg(rt, st) }
+    }
+    rt.session = handle
+    rt.model = model_path.clone()
+}
+
+fn style_code(style: str) -> i32 {
+    if style == "clean" { 2i32 } else if style == "verbatim" { 1i32 } else { 0i32 }
+}
+
+/// Load the stock transcribe.cpp model/session ahead of the first job.
+pub fn prepare(mut rt: Runtime, model_path: str) needs {
+    lstt.win32.Win32, Abi, std.Unsafe,
+} fails { Failure } {
+    ensure_model(mut rt, model_path)?
+}
+
+pub fn close_model(mut rt: Runtime) needs { Abi } {
+    if rt.session != 0u64 {
+        Abi.close(rt.p_close, rt.session)
+        rt.session = 0u64
+        rt.model = ""
+    }
+}
+
+pub fn transcribe_wav(
+    mut rt: Runtime, model_path: str, style: str, wav_path: str,
+) -> Transcript needs { lstt.win32.Win32, Abi, std.Unsafe, std.sys.Fs, std.sys.Clock }
+    fails { Failure } {
+    ensure_model(mut rt, model_path)?
+    let bytes = std.sys.Fs.read_regular_bounded(wav_path, 1073741824u64) catch {
+        std.sys.IoError { .. } => fail Failure { message: "could not read the audio file" },
+    }
+    let raw = bytes.view_of()
+    let .Some(info) = wav_pcm16(raw) else {
+        fail Failure { message: "unsupported audio format (need 16 kHz mono 16-bit PCM WAV)" }
+    }
+    if info.samples == 0u64 {
+        fail Failure { message: "audio is empty" }
+    }
+    let pcm = Vec.with_capacity<f32>(info.samples)
+    let i: u64 = 0
+    while i < info.samples {
+        let s = std.bytes.load_i16_le(raw, info.off + i * 2u64)
+        pcm.push(s.to_f32() / 32768.0)
+        i += 1u64
+    }
+    let params = RunParams {}
+    Abi.run_params_init(rt.p_run_init, mut params)
+    params.task = 0
+    params.timestamps = 0
+    params.pnc = 0
+    params.itn = 0
+    params.diarize = 0
+    params.spec_k_drafts = -1
+    params.keep_special_tags = 0u8
+    params.family = 0u64
+    params.vocabulary = 0u64
+    params.n_vocabulary = 0
+    params.prompt = 0u64
+    params.prefix = 0u64
+    params.transcript_style = style_code(style)
+    params.language = std.ffi.CStr.as_ptr(c"en")
+    let t0 = std.time.wall_ns()
+    let st = Abi.run(rt.p_run, rt.session, pcm.view_of(), info.samples.to_i32(), params)
+    let wall_ns = std.time.wall_ns() - t0
+    if st != 0i32 {
+        fail Failure { message: status_msg(rt, st) }
+    }
+    let text = read_cstr(Abi.full_text(rt.p_full_text, rt.session))
+    let tm = Timings {}
+    Abi.timings_init(rt.p_timings_init, mut tm)
+    let gt = Abi.get_timings(rt.p_get_timings, rt.session, mut tm)
+    let mel = if gt == 0i32 { tm.mel_ms.to_f64() } else { 0.0 }
+    let enc = if gt == 0i32 { tm.encode_ms.to_f64() } else { 0.0 }
+    let dec = if gt == 0i32 { tm.decode_ms.to_f64() } else { 0.0 }
+    Transcript {
+        text,
+        mel_ms: mel,
+        encode_ms: enc,
+        decode_ms: dec,
+        wall_ms: wall_ns.to_f64() / 1000000.0,
+    }
+}

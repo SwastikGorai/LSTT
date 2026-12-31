@@ -1,0 +1,34 @@
+#version 450
+// FP32 FMA throughput probe: 8 independent vec4 fma chains per thread. 64 FLOPs per loop iter.
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer In { vec4 in_a[]; };
+layout(std430, binding = 1) writeonly buffer Out { float o[]; };
+layout(push_constant) uniform PC { uint iters; };
+
+void main() {
+    const uint tid = gl_GlobalInvocationID.x;
+    const vec4 a = in_a[(tid + 17u) & 63u];
+    const vec4 b = in_a[(tid + 23u) & 63u];
+    // distinct initial loads so the compiler cannot CSE the 8 chains
+    vec4 acc0 = in_a[tid & 63u];
+    vec4 acc1 = in_a[(tid + 1u) & 63u];
+    vec4 acc2 = in_a[(tid + 2u) & 63u];
+    vec4 acc3 = in_a[(tid + 3u) & 63u];
+    vec4 acc4 = in_a[(tid + 4u) & 63u];
+    vec4 acc5 = in_a[(tid + 5u) & 63u];
+    vec4 acc6 = in_a[(tid + 6u) & 63u];
+    vec4 acc7 = in_a[(tid + 7u) & 63u];
+    for (uint i = 0; i < iters; ++i) {
+        acc0 = fma(acc0, a, b);
+        acc1 = fma(acc1, a, b);
+        acc2 = fma(acc2, a, b);
+        acc3 = fma(acc3, a, b);
+        acc4 = fma(acc4, a, b);
+        acc5 = fma(acc5, a, b);
+        acc6 = fma(acc6, a, b);
+        acc7 = fma(acc7, a, b);
+    }
+    const vec4 s = acc0 + acc1 + acc2 + acc3 + acc4 + acc5 + acc6 + acc7;
+    o[tid] = s.x + s.y + s.z + s.w;
+}

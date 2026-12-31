@@ -1,0 +1,32 @@
+#version 450
+// y[N] = W[N,K] (f16, row-major) * x[K] (f16). One workgroup of 128 threads per row.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer X { f16vec4 x[]; };
+layout(std430, binding = 1) readonly buffer W { f16vec4 w[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint N; uint K; };
+
+shared float red[128];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (row >= N) return;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint nvec = K >> 2;
+    float acc = 0.0;
+    for (uint v = tid; v < nvec; v += 128u) {
+        const vec4 wf = vec4(w[row * nvec + v]);
+        const vec4 xf = vec4(x[v]);
+        acc += dot(wf, xf);
+    }
+    red[tid] = acc;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    if (tid == 0u) y[row] = red[0];
+}

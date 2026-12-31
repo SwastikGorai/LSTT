@@ -1,0 +1,108 @@
+#version 450
+// Tiled encoder self-attention (hd=96): 16 queries/workgroup, 16-key tiles staged in shared
+// K/V, online softmax. Each query is an 8-lane group; max/sum use subgroup shuffles and exp
+// runs once per key.
+// Q,K,V layout [nh][T][96] viewed as vec4[24]; O layout [T][nh*96] viewed as vec4[nh*24].
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Q { vec4 q4[]; };
+layout(std430, binding = 1) readonly buffer K { vec4 k4[]; };
+layout(std430, binding = 2) readonly buffer V { vec4 v4[]; };
+layout(std430, binding = 3) writeonly buffer O { vec4 o4[]; };
+layout(push_constant, std430) uniform PC { uint T; uint valid; uint nh; uint hd; uint scale_bits; };
+
+shared vec4 sQ[16][25];
+shared vec4 sK[16][25];
+shared vec4 sV[16][25];
+shared float sW[16][16];
+
+float reduce8_max(float v) {
+    v = max(v, subgroupShuffleXor(v, 1u));
+    v = max(v, subgroupShuffleXor(v, 2u));
+    v = max(v, subgroupShuffleXor(v, 4u));
+    return v;
+}
+float reduce8_add(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    return v;
+}
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint tq0 = gl_WorkGroupID.y * 16u;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint qi = tid / 8u;    // 0..15 query in tile
+    const uint lane = tid % 8u;  // 0..7 within query group
+    const float scale = uintBitsToFloat(scale_bits);
+    const uint qt = tq0 + qi;
+
+    if (qt < T) {
+        for (uint j = 0; j < 3u; ++j) {
+            const uint v = lane + j * 8u;
+            sQ[qi][v] = q4[(h * T + qt) * 24u + v];
+        }
+    } else {
+        for (uint j = 0; j < 3u; ++j) sQ[qi][lane + j * 8u] = vec4(0.0);
+    }
+    barrier();
+
+    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0), acc2 = vec4(0.0);
+    float mval = -3.402823466e38;
+    float lsum = 0.0;
+
+    for (uint k0 = 0; k0 < valid; k0 += 16u) {
+        for (uint idx = tid; idx < 384u; idx += 128u) {
+            const uint kk = idx / 24u;
+            const uint v = idx % 24u;
+            const uint tk = k0 + kk;
+            const bool ok = tk < valid;
+            sK[kk][v] = ok ? k4[(h * T + tk) * 24u + v] : vec4(0.0);
+            sV[kk][v] = ok ? v4[(h * T + tk) * 24u + v] : vec4(0.0);
+        }
+        barrier();
+
+        const uint tk0 = k0 + lane;
+        const uint tk1 = k0 + lane + 8u;
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0);
+        for (uint v = 0; v < 24u; ++v) {
+            const vec4 qv = sQ[qi][v];
+            a0 = fma(qv, sK[lane][v], a0);
+            a1 = fma(qv, sK[lane + 8u][v], a1);
+        }
+        const float s0 = (tk0 < valid) ? ((a0.x + a0.y) + (a0.z + a0.w)) * scale : -3.402823466e38;
+        const float s1 = (tk1 < valid) ? ((a1.x + a1.y) + (a1.z + a1.w)) * scale : -3.402823466e38;
+        const float m_tile = reduce8_max(max(s0, s1));
+        const float m_new = max(mval, m_tile);
+        const float rescale = exp(mval - m_new);
+        const float w0 = (tk0 < valid) ? exp(s0 - m_new) : 0.0;
+        const float w1 = (tk1 < valid) ? exp(s1 - m_new) : 0.0;
+        const float l_tile = reduce8_add(w0 + w1);
+        sW[qi][lane] = w0;
+        sW[qi][lane + 8u] = w1;
+        acc0 *= rescale;
+        acc1 *= rescale;
+        acc2 *= rescale;
+        lsum = lsum * rescale + l_tile;
+        mval = m_new;
+        barrier();
+
+        [[unroll]] for (uint kk = 0; kk < 16u; ++kk) {
+            const float w = sW[qi][kk];
+            acc0 = fma(vec4(w), sV[kk][lane], acc0);
+            acc1 = fma(vec4(w), sV[kk][lane + 8u], acc1);
+            acc2 = fma(vec4(w), sV[kk][lane + 16u], acc2);
+        }
+        barrier();
+    }
+
+    if (qt < T) {
+        const float inv = 1.0 / lsum;
+        const uint ob = qt * (nh * 24u) + h * 24u;
+        o4[ob + lane] = acc0 * inv;
+        o4[ob + lane + 8u] = acc1 * inv;
+        o4[ob + lane + 16u] = acc2 * inv;
+    }
+}

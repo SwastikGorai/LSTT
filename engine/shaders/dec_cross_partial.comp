@@ -1,0 +1,80 @@
+#version 450
+// Decoder cross-attention split-key partial: one workgroup per (head, key chunk of 64 keys).
+// vec4 K/Q loads + 4-way unrolled V accumulation; subgroup max/sum reductions.
+// Q [H*128] vec4; Kc [H][Tstride][128] vec4; Vc [H][Tstride][128] scalar;
+// partial O [H][nchunks][128] scalar (unnormalized); stats [2][H][nchunks] (max, sum).
+// nchunks == 1 writes the final normalized head output straight to PartO (bound to O) and skips
+// the stats/reduce pass.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Q { vec4 q4[]; };
+layout(std430, binding = 1) readonly buffer Kc { vec4 kc4[]; };
+layout(std430, binding = 2) readonly buffer Vc { float vc[]; };
+layout(std430, binding = 3) writeonly buffer PartO { float po[]; };
+layout(std430, binding = 4) writeonly buffer Stats { float st[]; };
+layout(push_constant, std430) uniform PC { uint H; uint Tstride; uint Tvalid; uint nchunks; uint scale_bits; };
+
+shared float scores[64];
+shared float redM[8];
+shared float redS[8];
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint chunk = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    const float scale = uintBitsToFloat(scale_bits);
+    const uint kstart = chunk * 64u;
+    const uint kend = min(kstart + 64u, Tvalid);
+
+    float s0 = -3.402823466e38;
+    if (tid < 64u) {
+        const uint tk = kstart + tid;
+        if (tk < kend) {
+            const uint qb = h * 32u;
+            const uint kb = (h * Tstride + tk) * 32u;
+            vec4 a = vec4(0.0);
+            for (uint j = 0; j < 32u; ++j) a = fma(q4[qb + j], kc4[kb + j], a);
+            s0 = ((a.x + a.y) + (a.z + a.w)) * scale;
+        }
+    }
+    const float smax = subgroupMax(s0);
+    if (gl_SubgroupInvocationID == 0u) redM[gl_SubgroupID] = smax;
+    barrier();
+    float mx = -3.402823466e38;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) mx = max(mx, redM[i]);
+
+    float e0 = 0.0;
+    if (tid < 64u) {
+        const uint tk = kstart + tid;
+        e0 = (tk < kend) ? exp(s0 - mx) : 0.0;
+        scores[tid] = e0;
+    }
+    const float ssum = subgroupAdd(e0);
+    if (gl_SubgroupInvocationID == 0u) redS[gl_SubgroupID] = ssum;
+    barrier();
+    float sum = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) sum += redS[i];
+
+    const uint cnt = kend - kstart;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    uint kk = 0;
+    for (; kk + 3u < cnt; kk += 4u) {
+        a0 += scores[kk] * vc[(h * Tstride + kstart + kk) * 128u + tid];
+        a1 += scores[kk + 1u] * vc[(h * Tstride + kstart + kk + 1u) * 128u + tid];
+        a2 += scores[kk + 2u] * vc[(h * Tstride + kstart + kk + 2u) * 128u + tid];
+        a3 += scores[kk + 3u] * vc[(h * Tstride + kstart + kk + 3u) * 128u + tid];
+    }
+    for (; kk < cnt; ++kk) a0 += scores[kk] * vc[(h * Tstride + kstart + kk) * 128u + tid];
+    const float acc = (a0 + a1) + (a2 + a3);
+    const uint idx = h * nchunks + chunk;
+    if (nchunks == 1u) {
+        po[h * 128u + tid] = sum > 0.0 ? acc / sum : 0.0;
+    } else {
+        po[idx * 128u + tid] = acc;
+        if (tid == 0u) {
+            st[idx] = mx;
+            st[H * nchunks + idx] = sum;
+        }
+    }
+}

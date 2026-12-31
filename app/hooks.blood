@@ -1,0 +1,403 @@
+namespace lstt.win32
+
+@derive(Copy, Eq) pub struct HookEvent {
+    pub kind: i32
+    pub code: u32
+    pub down: bool
+}
+
+pub struct HookState {
+    pub kind: i32,
+    pub toggle: bool,
+    pub vk: u32,
+    pub mods: u32,
+    pub main_is_modifier: bool,
+    pub button: i32,
+    pub capture_mode: bool,
+    pub active: bool,
+    pub mouse_down: bool,
+    pub held: [bool; 256],
+    pub suppressed: [bool; 256],
+    pub events: [HookEvent; 64],
+    pub head: u32,
+    pub tail: u32,
+    pub count: u32,
+    pub thread_id: u32,
+    pub hwnd: u64,
+    pub installed: bool,
+    pub stop: bool,
+}
+
+fn hooks_initial() -> HookState {
+    HookState {
+        kind: 0,
+        toggle: false,
+        vk: 0u32,
+        mods: 0u32,
+        main_is_modifier: false,
+        button: 0,
+        capture_mode: false,
+        active: false,
+        mouse_down: false,
+        held: [false; 256],
+        suppressed: [false; 256],
+        events: [HookEvent { kind: 0, code: 0u32, down: false }; 64],
+        head: 0u32,
+        tail: 0u32,
+        count: 0u32,
+        thread_id: 0u32,
+        hwnd: 0u64,
+        installed: false,
+        stop: false,
+    }
+}
+
+fn hook_push(mut st: HookState, kind: i32, code: u32, down: bool) {
+    if st.count >= 64u32 { return }
+    let at = st.tail.to_u64()
+    st.events[at] = HookEvent { kind, code, down }
+    st.tail = (st.tail + 1u32) % 64u32
+    st.count += 1u32
+}
+
+fn hook_take(mut st: HookState) -> Option<HookEvent> {
+    if st.count == 0u32 { return .None }
+    let at = st.head.to_u64()
+    let ev = st.events[at]
+    st.head = (st.head + 1u32) % 64u32
+    st.count -= 1u32
+    .Some(ev)
+}
+
+fn current_mods(st: HookState, exclude: u32) -> u32 {
+    let mask: u32 = 0
+    let vk: u32 = 1
+    while vk < 256u32 {
+        if vk != exclude && st.held[vk.to_u64()] {
+            mask |= lstt.hotkeys.mod_group(vk)
+        }
+        vk += 1u32
+    }
+    mask
+}
+
+fn trigger_down(mut st: HookState) {
+    if st.toggle {
+        if st.active {
+            st.active = false
+            hook_push(mut st, 2, 0u32, true)
+        } else {
+            st.active = true
+            hook_push(mut st, 1, 0u32, true)
+        }
+    } else if !st.active {
+        st.active = true
+        hook_push(mut st, 1, 0u32, true)
+    }
+}
+
+fn kb_down(mut st: HookState, vk: u32) -> bool {
+    if vk >= 256u32 { return false }
+    let vi = vk.to_u64()
+    if st.held[vi] { return st.suppressed[vi] }
+    st.held[vi] = true
+    if st.capture_mode {
+        hook_push(mut st, 4, vk, true)
+        return false
+    }
+    if vk == VK_ESCAPE && st.active {
+        st.suppressed[vi] = true
+        st.active = false
+        hook_push(mut st, 3, 0u32, true)
+        return true
+    }
+    if st.kind != 0 { return false }
+    if st.main_is_modifier {
+        if vk == st.vk && current_mods(st, vk) == 0u32 {
+            st.suppressed[vi] = true
+            trigger_down(mut st)
+            return true
+        }
+        return false
+    }
+    if vk != st.vk { return false }
+    if current_mods(st, 0u32) != st.mods { return false }
+    st.suppressed[vi] = true
+    trigger_down(mut st)
+    true
+}
+
+fn kb_up(mut st: HookState, vk: u32) -> bool {
+    if vk >= 256u32 { return false }
+    let vi = vk.to_u64()
+    st.held[vi] = false
+    let consume = st.suppressed[vi]
+    st.suppressed[vi] = false
+    if st.capture_mode {
+        hook_push(mut st, 4, vk, false)
+        return false
+    }
+    if st.active && !st.toggle && st.kind == 0 {
+        if vk == st.vk || (st.mods & lstt.hotkeys.mod_group(vk)) != 0u32 {
+            st.active = false
+            hook_push(mut st, 2, 0u32, true)
+        }
+    }
+    consume
+}
+
+fn ms_event(mut st: HookState, button: i32, down: bool) -> bool {
+    if st.capture_mode {
+        if down { hook_push(mut st, 5, button.to_u32(), true) }
+        return false
+    }
+    if st.kind != 1 || button != st.button { return false }
+    if down {
+        if st.mouse_down { return true }
+        st.mouse_down = true
+        trigger_down(mut st)
+        return true
+    }
+    if !st.mouse_down { return false }
+    st.mouse_down = false
+    if st.active && !st.toggle {
+        st.active = false
+        hook_push(mut st, 2, 0u32, true)
+    }
+    true
+}
+
+fn hook_dispatch_key(handle: u64, vk: u32, down: bool) -> bool {
+    loop {
+        let res: Option<bool> = std.hot.try_with_box_mut<HookState, bool>(handle) { mut st =>
+            if down { kb_down(mut st, vk) } else { kb_up(mut st, vk) }
+        }
+        if res is .Some(v) { return v }
+    }
+}
+
+fn hook_dispatch_mouse(handle: u64, button: i32, down: bool) -> bool {
+    loop {
+        let res: Option<bool> = std.hot.try_with_box_mut<HookState, bool>(handle) { mut st =>
+            ms_event(mut st, button, down)
+        }
+        if res is .Some(v) { return v }
+    }
+}
+
+fn hook_handle_from_window() -> u64 needs { Win32 } {
+    let cls = to_wide_nul("STATIC")
+    let title = to_wide_nul("LSTT_HookState")
+    let hwnd = Win32.find_window_w(cls.view_of(), title.view_of())
+    if hwnd == 0u64 { return 0u64 }
+    let prop = to_wide_nul("h")
+    Win32.get_prop_w(hwnd, prop.view_of())
+}
+
+fn kb_hook_impl(code: i32, wparam: u64, lparam: i64) -> i64 needs { std.Unsafe, Win32 } {
+    if code == 0 && lparam != 0i64 {
+        let kb = std.ffi.Ptr.from_raw<KbdLlHookStruct>(lparam.to_u64()).read()
+        if kb.dw_extra_info != INJECT_MAGIC {
+            let down = wparam == 0x0100u64 || wparam == 0x0104u64
+            let up = wparam == 0x0101u64 || wparam == 0x0105u64
+            if down || up {
+                let handle = hook_handle_from_window()
+                if handle != 0u64 {
+                    if hook_dispatch_key(handle, kb.vk_code, down) { return 1i64 }
+                }
+            }
+        }
+    }
+    Win32.call_next_hook_ex(0u64, code, wparam, lparam)
+}
+
+fn ms_hook_impl(code: i32, wparam: u64, lparam: i64) -> i64 needs { std.Unsafe, Win32 } {
+    if code == 0 && lparam != 0i64 {
+        let ms = std.ffi.Ptr.from_raw<MsLlHookStruct>(lparam.to_u64()).read()
+        if ms.dw_extra_info != INJECT_MAGIC {
+            let button: i32 = -1
+            let down = false
+            if wparam == 0x020Bu64 || wparam == 0x020Cu64 {
+                let xb = (ms.mouse_data >> 16u32) & 0xFFFFu32
+                if xb == 1u32 { button = 0 } else if xb == 2u32 { button = 1 }
+                down = wparam == 0x020Bu64
+            } else if wparam == 0x0207u64 || wparam == 0x0208u64 {
+                button = 2
+                down = wparam == 0x0207u64
+            }
+            if button >= 0 {
+                let handle = hook_handle_from_window()
+                if handle != 0u64 {
+                    if hook_dispatch_mouse(handle, button, down) { return 1i64 }
+                }
+            }
+        }
+    }
+    Win32.call_next_hook_ex(0u64, code, wparam, lparam)
+}
+
+@c_fn("lstt_kb_hook")
+pub fn kb_hook(code: i32, wparam: u64, lparam: i64) -> i64 {
+    provide { std.Unsafe, Win32 } { kb_hook_impl(code, wparam, lparam) }
+}
+
+@c_fn("lstt_ms_hook")
+pub fn ms_hook(code: i32, wparam: u64, lparam: i64) -> i64 {
+    provide { std.Unsafe, Win32 } { ms_hook_impl(code, wparam, lparam) }
+}
+
+pub fn hooks_new() -> u64 {
+    match std.hot.try_box_new_shared<HookState>(hooks_initial()) {
+        .Ok(h) => h,
+        .Err(_) => 0u64,
+    }
+}
+
+pub fn hooks_drop(handle: u64) {
+    if handle != 0u64 { let _ = std.hot.try_box_drop<HookState>(handle) }
+}
+
+fn hooks_with(handle: u64, kind: i32, toggle: bool, vk: u32, mods: u32, main_is_modifier: bool, button: i32) {
+    if handle == 0u64 { return }
+    loop {
+        let done: Option<bool> = std.hot.try_with_box_mut<HookState, bool>(handle) { mut st =>
+            st.kind = kind
+            st.toggle = toggle
+            st.vk = vk
+            st.mods = mods
+            st.main_is_modifier = main_is_modifier
+            st.button = button
+            st.active = false
+            st.mouse_down = false
+            let i: u64 = 0
+            while i < 256u64 {
+                st.held[i] = false
+                st.suppressed[i] = false
+                i += 1u64
+            }
+            true
+        }
+        if done is .Some(_) { return }
+    }
+}
+
+pub fn hooks_configure(handle: u64, kind: i32, toggle: bool, vk: u32, mods: u32, main_is_modifier: bool, button: i32) {
+    hooks_with(handle, kind, toggle, vk, mods, main_is_modifier, button)
+}
+
+pub fn hooks_reset(handle: u64) {
+    if handle == 0u64 { return }
+    loop {
+        let done: Option<bool> = std.hot.try_with_box_mut<HookState, bool>(handle) { mut st =>
+            st.capture_mode = false
+            st.active = false
+            st.mouse_down = false
+            let i: u64 = 0
+            while i < 256u64 {
+                st.held[i] = false
+                st.suppressed[i] = false
+                i += 1u64
+            }
+            st.head = 0u32
+            st.tail = 0u32
+            st.count = 0u32
+            true
+        }
+        if done is .Some(_) { return }
+    }
+}
+
+pub fn hooks_set_capture(handle: u64, on: bool) {
+    if handle == 0u64 { return }
+    loop {
+        let done: Option<bool> = std.hot.try_with_box_mut<HookState, bool>(handle) { mut st =>
+            st.capture_mode = on
+            true
+        }
+        if done is .Some(_) { return }
+    }
+}
+
+pub fn hooks_poll(handle: u64) -> Option<HookEvent> {
+    if handle == 0u64 { return .None }
+    loop {
+        let res: Option<Option<HookEvent>> = std.hot.try_with_box_mut<HookState, Option<HookEvent>>(handle) { mut st =>
+            hook_take(mut st)
+        }
+        if res is .Some(inner) { return inner }
+    }
+}
+
+pub fn hooks_shutdown(handle: u64) needs { Win32 } {
+    if handle == 0u64 { return }
+    loop {
+        let res: Option<u32> = std.hot.try_with_box_mut<HookState, u32>(handle) { mut st =>
+            st.stop = true
+            st.thread_id
+        }
+        if res is .Some(tid) {
+            if tid != 0u32 {
+                let _ = Win32.post_thread_message_w(tid, 0x12u32, 0u64, 0i64)
+            }
+            return
+        }
+    }
+}
+
+pub fn hooks_thread_main(handle: u64) needs { Win32 } {
+    if handle == 0u64 { return }
+    let cls = to_wide_nul("STATIC")
+    let title = to_wide_nul("LSTT_HookState")
+    let inst = Win32.get_module_handle_w(0u64)
+    let hwnd = Win32.create_window_ex_w(
+        0u32, cls.view_of(), title.view_of(), 0u32, 0i32, 0i32, 0i32, 0i32, 0u64, 0u64, inst, 0u64,
+    )
+    if hwnd == 0u64 { return }
+    let prop = to_wide_nul("h")
+    let _ = Win32.set_prop_w(hwnd, prop.view_of(), handle)
+    let tid = Win32.get_current_thread_id()
+    loop {
+        let done: Option<bool> = std.hot.try_with_box_mut<HookState, bool>(handle) { mut st =>
+            st.thread_id = tid
+            st.hwnd = hwnd
+            true
+        }
+        if done is .Some(_) { break }
+    }
+    let stop_now = loop {
+        let res: Option<bool> = std.hot.try_with_box<HookState, bool>(handle) { st => st.stop }
+        if res is .Some(v) { break v }
+    }
+    if stop_now {
+        let _ = Win32.destroy_window(hwnd)
+        return
+    }
+    let kb_cfn = Win32.kb_hook_addr()
+    let ms_cfn = Win32.ms_hook_addr()
+    let kb_hook = Win32.set_windows_hook_ex_w(13i32, .Some(kb_cfn), 0u64, 0u32)
+    let ms_hook = Win32.set_windows_hook_ex_w(14i32, .Some(ms_cfn), 0u64, 0u32)
+    if kb_hook == 0u64 || ms_hook == 0u64 {
+        if kb_hook != 0u64 { let _ = Win32.unhook_windows_hook_ex(kb_hook) }
+        if ms_hook != 0u64 { let _ = Win32.unhook_windows_hook_ex(ms_hook) }
+        let _ = Win32.destroy_window(hwnd)
+        return
+    }
+    loop {
+        let done: Option<bool> = std.hot.try_with_box_mut<HookState, bool>(handle) { mut st =>
+            st.installed = true
+            true
+        }
+        if done is .Some(_) { break }
+    }
+    let running = true
+    while running {
+        let msg = Msg {}
+        let r = Win32.get_message_w(mut msg, 0u64, 0u32, 0u32)
+        if r <= 0i32 { break }
+        let _ = Win32.translate_message(msg)
+        let _ = Win32.dispatch_message_w(msg)
+    }
+    let _ = Win32.unhook_windows_hook_ex(kb_hook)
+    let _ = Win32.unhook_windows_hook_ex(ms_hook)
+    let _ = Win32.destroy_window(hwnd)
+}

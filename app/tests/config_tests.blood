@@ -1,0 +1,66 @@
+namespace lstt.config
+
+fn cfg_dict(json: str) -> Config {
+    config_from_dict(json)
+}
+
+test "defaults on missing or corrupt" {
+    provide { std.sys.SystemFs } {
+        let d = Config {}
+        assert load_config("Z:/definitely/not/here/config.json") == d
+        assert config_from_dict("") == d
+        assert config_from_dict("{nope") == d
+        assert config_from_dict("[1,2]") == d
+    }
+}
+
+test "invalid fields fall back individually" {
+    let cfg = cfg_dict("{\"hotkey\":\"ctrl+a+b\",\"mode\":\"sideways\",\"style\":\"clean\",\"insert_mode\":\"telepathy\",\"restore_clipboard\":\"yes\",\"energy_gate\":false,\"gate_dbfs\":12,\"mic\":5,\"stream_preview\":\"yes\"}")
+    assert cfg.hotkey == "ctrl+alt+space"
+    assert cfg.mode == "hold"
+    assert cfg.style == "clean"
+    assert cfg.insert_mode == "paste"
+    assert cfg.restore_clipboard
+    assert !cfg.energy_gate
+    assert cfg.gate_dbfs == -60.0
+    assert cfg.mic == ""
+    assert !cfg.stream_preview
+}
+
+test "hotkey canonicalized on load" {
+    assert cfg_dict("{\"hotkey\":\"Shift+Ctrl+F9\"}").hotkey == "ctrl+shift+f9"
+    assert cfg_dict("{\"hotkey\":\"Ctrl+R\"}").hotkey == "ctrl+r"
+    assert cfg_dict("{\"hotkey\":\"CTRL_R\"}").hotkey == "ctrl_r"
+}
+
+test "model path legacy treated as default" {
+    assert cfg_dict("{\"model_path\":\"models/cohere-nano/cohere-transcribe-2.0-nano-Q8_0.gguf\"}").model_path == ""
+    assert cfg_dict("{\"model_path\":\"models\\\\cohere-nano\\\\cohere-transcribe-2.0-nano-Q8_0.gguf\"}").model_path == ""
+    assert cfg_dict("{\"model_path\":\"  /models/my.gguf \"}").model_path == "/models/my.gguf"
+}
+
+test "save and load roundtrip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("lstt-config")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let path = std.path.join(root, "config.json")
+        let cfg = Config {
+            hotkey: "f9",
+            mode: "toggle",
+            style: "clean",
+            insert_mode: "type",
+            restore_clipboard: false,
+            mic: "Windows WASAPI | Mic",
+            energy_gate: false,
+            gate_dbfs: -55.0,
+            model_path: "",
+            stream_preview: true,
+        }
+        save_config(cfg, path)?
+        assert load_config(path) == cfg
+        let text = std.sys.Fs.read_text(path)?
+        assert !text.contains("\r")
+        assert text.contains("\"hotkey\": \"f9\"")
+    }
+}

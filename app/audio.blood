@@ -1,0 +1,255 @@
+namespace lstt.audio
+
+pub struct AudioError { pub message: str }
+
+const AUDIO_RATE: u64 = 16000
+const RING_SAMPLES: u64 = 1920000u64
+const AUDIO_BUFFERS: u64 = 6u64
+const AUDIO_BUF_SAMPLES: u64 = 1600u64
+const AUDIO_BUF_BYTES: u64 = AUDIO_BUF_SAMPLES * 2u64
+
+pub struct AudioState {
+    pub hwi: u64,
+    pub running: bool,
+    pub hdrs: [lstt.win32.WaveHdr; 6],
+    pub ring: Vec<i16>,
+    pub count: u64,
+    pub capacity: u64,
+}
+
+pub fn new_state() -> AudioState {
+    let hdr = lstt.win32.WaveHdr {
+        lp_data: 0u64,
+        buffer_length: 0u32,
+        bytes_recorded: 0u32,
+        user: 0u64,
+        flags: 0u32,
+        loops: 0u32,
+        next: 0u64,
+        reserved: 0u64,
+    }
+    AudioState {
+        hwi: 0u64,
+        running: false,
+        hdrs: [hdr, hdr, hdr, hdr, hdr, hdr],
+        ring: Vec.filled<i16>(RING_SAMPLES, 0i16),
+        count: 0u64,
+        capacity: RING_SAMPLES,
+    }
+}
+
+fn cleanup(mut st: AudioState) needs { lstt.win32.Win32, std.Unsafe } {
+    let size = std.mem.size_of<lstt.win32.WaveHdr>().to_u32()
+    if st.hwi != 0u64 {
+        let hwi = st.hwi
+        let _ = lstt.win32.Win32.wave_in_stop(hwi)
+        let _ = lstt.win32.Win32.wave_in_reset(hwi)
+        let i: u64 = 0
+        while i < AUDIO_BUFFERS {
+            if (st.hdrs[i].flags & 2u32) != 0u32 {
+                let _ = lstt.win32.Win32.wave_in_unprepare_header(hwi, mut st.hdrs[i], size)
+            }
+            i += 1u64
+        }
+        let _ = lstt.win32.Win32.wave_in_close(hwi)
+        st.hwi = 0u64
+    }
+    st.running = false
+    let j: u64 = 0
+    while j < AUDIO_BUFFERS {
+        if st.hdrs[j].lp_data != 0u64 {
+            let p = std.ffi.MutPtr.from_raw<u8>(st.hdrs[j].lp_data)
+            let _ = lstt.win32.Win32.global_free(p)
+            st.hdrs[j].lp_data = 0u64
+        }
+        st.hdrs[j].flags = 0u32
+        st.hdrs[j].bytes_recorded = 0u32
+        st.hdrs[j].buffer_length = 0u32
+        j += 1u64
+    }
+}
+
+fn device_label(idx: i32) -> Option<str> needs { lstt.win32.Win32 } {
+    let caps = lstt.win32.WaveInCapsW {
+        pname: [0u16; 32],
+        mid: 0u16,
+        pid: 0u16,
+        driver_version: 0u32,
+        formats: 0u32,
+        channels: 0u16,
+        reserved: 0u16,
+    }
+    let size = std.mem.size_of<lstt.win32.WaveInCapsW>().to_u32()
+    if lstt.win32.Win32.wave_in_get_dev_caps_w(idx.to_u64(), mut caps, size) != 0u32 { return .None }
+    let name = ""
+    let i: u64 = 0
+    while i < 32u64 {
+        let c = caps.pname[i]
+        if c == 0u16 { break }
+        i += 1u64
+    }
+    let units = Vec.with_capacity<u16>(i)
+    let j: u64 = 0
+    while j < i {
+        units.push(caps.pname[j])
+        j += 1u64
+    }
+    let s = lstt.win32.wide_slice_to_str(units.view_of()) ?? ""
+    name = s
+    .Some("MME | ${name}")
+}
+
+pub fn list_input_devices() -> Vec<str> needs { lstt.win32.Win32 } {
+    let out: Vec<str> = []
+    let n = lstt.win32.Win32.wave_in_get_num_devs()
+    let i: u32 = 0
+    while i < n {
+        if device_label(i.to_i32()) is .Some(label) {
+            let dup = false
+            let j: u64 = 0
+            while j < out.len() {
+                if out[j] == label { dup = true; break }
+                j += 1u64
+            }
+            if !dup { out.push(label) }
+        }
+        i += 1u32
+    }
+    out
+}
+
+fn after_pipe(label: str) -> str {
+    let at = label.find(" | ") catch {
+        std.NotFound { .. } => return label.clone(),
+    }
+    if at + 3u64 <= label.len() { return label[at + 3u64..label.len()].clone() }
+    label.clone()
+}
+
+fn name_match(a: str, b: str) -> bool {
+    let la = std.text.ascii_lower_str(a)
+    let lb = std.text.ascii_lower_str(b)
+    if la == lb { return true }
+    if la.is_empty() || lb.is_empty() { return false }
+    la.starts_with(lb) || lb.starts_with(la)
+}
+
+pub fn resolve_input(label: str) -> (i32, str) needs { lstt.win32.Win32 } fails { AudioError } {
+    let n = lstt.win32.Win32.wave_in_get_num_devs().to_i32()
+    if n <= 0 { fail AudioError { message: "No microphone input device is available" } }
+    if label.is_empty() {
+        let name = device_label(0) ?? "MME | Default"
+        return (0, name)
+    }
+    let exact = label.trim()
+    let i: i32 = 0
+    while i < n {
+        if device_label(i) is .Some(dev) {
+            if dev == exact { return (i, dev) }
+        }
+        i += 1
+    }
+    let want = after_pipe(exact)
+    let k: i32 = 0
+    while k < n {
+        if device_label(k) is .Some(dev) {
+            if name_match(after_pipe(dev), want) { return (k, dev) }
+        }
+        k += 1
+    }
+    fail AudioError { message: "Microphone not found: $exact" }
+}
+
+pub fn start(mut st: AudioState, device_index: i32) -> bool needs { lstt.win32.Win32, std.Unsafe } {
+    cleanup(mut st)
+    st.count = 0u64
+    let i: u64 = 0
+    while i < AUDIO_BUFFERS {
+        let .Some(buf) = lstt.win32.Win32.global_alloc(0u32, AUDIO_BUF_BYTES) else {
+            cleanup(mut st)
+            return false
+        }
+        st.hdrs[i].lp_data = buf.raw()
+        st.hdrs[i].buffer_length = AUDIO_BUF_BYTES.to_u32()
+        st.hdrs[i].bytes_recorded = 0u32
+        st.hdrs[i].user = 0u64
+        st.hdrs[i].flags = 0u32
+        st.hdrs[i].loops = 0u32
+        st.hdrs[i].next = 0u64
+        st.hdrs[i].reserved = 0u64
+        i += 1u64
+    }
+    let fmt = lstt.win32.WaveFormatEx {
+        format_tag: 1u16,
+        channels: 1u16,
+        samples_per_sec: 16000u32,
+        avg_bytes_per_sec: 32000u32,
+        block_align: 2u16,
+        bits_per_sample: 16u16,
+        cb_size: 0u16,
+    }
+    let dev: u32 = if device_index < 0 { 0xFFFFFFFFu32 } else { device_index.to_u32() }
+    let hwi: u64 = 0u64
+    if lstt.win32.Win32.wave_in_open(mut hwi, dev, fmt, 0u64, 0u64, 0u32) != 0u32 {
+        cleanup(mut st)
+        return false
+    }
+    st.hwi = hwi
+    st.running = true
+    let size = std.mem.size_of<lstt.win32.WaveHdr>().to_u32()
+    let j: u64 = 0
+    while j < AUDIO_BUFFERS {
+        let r1 = lstt.win32.Win32.wave_in_prepare_header(hwi, mut st.hdrs[j], size)
+        if r1 != 0u32 { cleanup(mut st); return false }
+        let r2 = lstt.win32.Win32.wave_in_add_buffer(hwi, mut st.hdrs[j], size)
+        if r2 != 0u32 { cleanup(mut st); return false }
+        j += 1u64
+    }
+    if lstt.win32.Win32.wave_in_start(hwi) != 0u32 {
+        cleanup(mut st)
+        return false
+    }
+    true
+}
+
+pub fn poll(mut st: AudioState) needs { lstt.win32.Win32, std.Unsafe } {
+    if !st.running || st.hwi == 0u64 { return }
+    let size = std.mem.size_of<lstt.win32.WaveHdr>().to_u32()
+    let i: u64 = 0
+    while i < AUDIO_BUFFERS {
+        if (st.hdrs[i].flags & 1u32) != 0u32 {
+            let samples = st.hdrs[i].bytes_recorded.to_u64() / 2u64
+            if samples > 0u64 && st.count < st.capacity {
+                let space = st.capacity - st.count
+                let n = if samples < space { samples } else { space }
+                let at = st.count
+                let dest = st.ring.slice_mut(at, at + n)
+                let src = std.ffi.MutPtr.from_raw<u8>(st.hdrs[i].lp_data)
+                lstt.win32.Win32.rtl_copy_from_raw_i16(mut dest, src, n * 2u64)
+                st.count += n
+            }
+            st.hdrs[i].bytes_recorded = 0u32
+            let _ = lstt.win32.Win32.wave_in_add_buffer(st.hwi, mut st.hdrs[i], size)
+        }
+        i += 1u64
+    }
+}
+
+pub fn snapshot(mut st: AudioState) -> Vec<i16> needs { lstt.win32.Win32, std.Unsafe } {
+    poll(mut st)
+    if st.count == 0u64 { return Vec.new<i16>() }
+    st.ring.slice(0u64, st.count)
+}
+
+pub fn finish(mut st: AudioState) -> Vec<i16> needs { lstt.win32.Win32, std.Unsafe } {
+    poll(mut st)
+    let out = if st.count == 0u64 { Vec.new<i16>() } else { st.ring.slice(0u64, st.count) }
+    cleanup(mut st)
+    st.count = 0u64
+    out
+}
+
+pub fn cancel(mut st: AudioState) needs { lstt.win32.Win32, std.Unsafe } {
+    cleanup(mut st)
+    st.count = 0u64
+}

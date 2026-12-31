@@ -1,0 +1,19 @@
+namespace lstt.engine
+
+test "engine ready line decodes" {
+    let r = decode_ready("{\"ready\":true,\"device\":\"Vulkan0\"}") ?? EngineReady {}
+    assert r.ready && r.device == "Vulkan0"
+}
+
+test "engine reply decodes with and without optional timing fields" {
+    let r = decode_reply("{\"ok\":true,\"text\":\"hi\",\"encode_ms\":12.5}") ?? EngineReply {}
+    assert r.ok && r.text == "hi" && r.encode_ms == 12.5 && r.decode_ms == 0.0
+    let bad = decode_reply("{\"ok\":false,\"error\":\"boom\",\"aborted\":true}") ?? EngineReply {}
+    assert !bad.ok && bad.aborted && bad.error == "boom"
+    assert decode_reply("not json") is .None
+}
+
+test "unknown json fields are ignored" {
+    let r = decode_reply("{\"ok\":true,\"text\":\"x\",\"extra\":123}") ?? EngineReply {}
+    assert r.ok && r.text == "x"
+}

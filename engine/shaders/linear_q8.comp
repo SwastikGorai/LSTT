@@ -1,0 +1,98 @@
+#version 450
+// C[M,N] = A[M,K] (f32) x W[N,K]^T (Q8_0 blocks) + optional bias[N]. 64x64 tile, 16x16 threads, 4x4/thread.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_control_flow_attributes : enable
+
+struct block_q8_0 {
+    float16_t d;
+    int8_t qs[32];
+};
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer W { block_q8_0 w[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
+layout(push_constant, std430) uniform PC { uint M; uint N; uint K; uint has_bias; };
+
+shared float sA[64][17];
+shared float sB[64][17];
+
+void main() {
+    const uint tx = gl_LocalInvocationID.x;
+    const uint ty = gl_LocalInvocationID.y;
+    const uint tid = ty * 16u + tx;
+    const uint wgN = gl_WorkGroupID.x * 64u;
+    const uint wgM = gl_WorkGroupID.y * 64u;
+    const uint nblocks = K >> 5;
+
+    float acc[4][4];
+    [[unroll]] for (int i = 0; i < 4; ++i)
+        [[unroll]] for (int j = 0; j < 4; ++j)
+            acc[i][j] = 0.0;
+
+    for (uint kt = 0; kt < K; kt += 16u) {
+        const uint lin = tid * 4u;
+        const uint r = lin / 16u;
+        const uint col = lin % 16u;
+        const uint gm = wgM + r;
+        const uint gn = wgN + r;
+        const uint gk = kt + col;
+        [[unroll]] for (uint t = 0; t < 4u; ++t) {
+            sA[r][col + t] = (gm < M) ? a[gm * K + gk + t] : 0.0;
+        }
+        if (gn < N) {
+            const block_q8_0 blk = w[gn * nblocks + (kt >> 5)];
+            const uint inner = (kt & 31u) + col;
+            [[unroll]] for (uint t = 0; t < 4u; ++t) {
+                sB[r][col + t] = float(blk.d) * float(blk.qs[inner + t]);
+            }
+        } else {
+            [[unroll]] for (uint t = 0; t < 4u; ++t) sB[r][col + t] = 0.0;
+        }
+        barrier();
+        [[unroll]] for (uint k = 0; k < 16u; ++k) {
+            const float a0 = sA[ty * 4u + 0u][k];
+            const float a1 = sA[ty * 4u + 1u][k];
+            const float a2 = sA[ty * 4u + 2u][k];
+            const float a3 = sA[ty * 4u + 3u][k];
+            const float b0 = sB[tx * 4u + 0u][k];
+            const float b1 = sB[tx * 4u + 1u][k];
+            const float b2 = sB[tx * 4u + 2u][k];
+            const float b3 = sB[tx * 4u + 3u][k];
+            acc[0][0] = fma(a0, b0, acc[0][0]);
+            acc[0][1] = fma(a0, b1, acc[0][1]);
+            acc[0][2] = fma(a0, b2, acc[0][2]);
+            acc[0][3] = fma(a0, b3, acc[0][3]);
+            acc[1][0] = fma(a1, b0, acc[1][0]);
+            acc[1][1] = fma(a1, b1, acc[1][1]);
+            acc[1][2] = fma(a1, b2, acc[1][2]);
+            acc[1][3] = fma(a1, b3, acc[1][3]);
+            acc[2][0] = fma(a2, b0, acc[2][0]);
+            acc[2][1] = fma(a2, b1, acc[2][1]);
+            acc[2][2] = fma(a2, b2, acc[2][2]);
+            acc[2][3] = fma(a2, b3, acc[2][3]);
+            acc[3][0] = fma(a3, b0, acc[3][0]);
+            acc[3][1] = fma(a3, b1, acc[3][1]);
+            acc[3][2] = fma(a3, b2, acc[3][2]);
+            acc[3][3] = fma(a3, b3, acc[3][3]);
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint i = 0; i < 4u; ++i) {
+        const uint m = wgM + ty * 4u + i;
+        if (m < M) {
+            [[unroll]] for (uint j = 0; j < 4u; ++j) {
+                const uint n = wgN + tx * 4u + j;
+                if (n < N) {
+                    float v = acc[i][j];
+                    if (has_bias != 0u) v += bias[n];
+                    c[m * N + n] = v;
+                }
+            }
+        }
+    }
+}

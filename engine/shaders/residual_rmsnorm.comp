@@ -1,0 +1,34 @@
+#version 450
+// Fused decoder residual + RMSNorm: x[row] += scale * tmp[row] (in place on x) and
+// h[row,j] = x[row,j] * rsqrt(mean(x^2) + eps) * w[j]. One workgroup (256 threads) per row.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Tmp { float tmp[]; };
+layout(std430, binding = 2) readonly buffer W { float w[]; };
+layout(std430, binding = 3) writeonly buffer H { float h[]; };
+layout(push_constant, std430) uniform PC { uint M; uint C; uint eps_bits; uint scale_bits; };
+
+shared float red[8];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (row >= M) return;
+    const uint tid = gl_LocalInvocationID.x;
+    const float scale = uintBitsToFloat(scale_bits);
+    const uint base = row * C;
+    float sum = 0.0;
+    for (uint j = tid; j < C; j += 256u) {
+        const float v = x[base + j] + scale * tmp[base + j];
+        x[base + j] = v;
+        sum += v * v;
+    }
+    const float s = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = s;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) tot += red[i];
+    const float inv = inversesqrt(tot / float(C) + uintBitsToFloat(eps_bits));
+    for (uint j = tid; j < C; j += 256u) h[base + j] = x[base + j] * inv * w[j];
+}

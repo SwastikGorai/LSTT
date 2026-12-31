@@ -1,0 +1,29 @@
+namespace lstt.modeldl
+
+test "sha256 of a known file matches" {
+    provide { lstt.win32.Win32, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("lstt-sha")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p = std.path.join(std.r#test.TempDir.path(td), "abc.txt")
+        std.sys.Fs.write(p, std.bytes.of_str("abc"))?
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert sha256_file_hex(p) == .Some(digest.clone())
+        assert verify_file(p, 3u64, digest)
+    }
+}
+
+test "verify rejects wrong size or digest" {
+    provide { lstt.win32.Win32, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("lstt-sha2")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let p = std.path.join(std.r#test.TempDir.path(td), "abc.txt")
+        std.sys.Fs.write(p, std.bytes.of_str("abc"))?
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert !verify_file(p, 4u64, digest)
+        assert !verify_file(p, 3u64, "0000000000000000000000000000000000000000000000000000000000000000")
+    }
+}
+
+test "part path appends suffix" {
+    assert part_path("C:/x/model.gguf") == "C:/x/model.gguf.part"
+}

@@ -1,0 +1,38 @@
+#version 450
+// Decoder cross-attention split-key reduce: one workgroup (128 = hd) per head.
+// partO [H][nchunks][128] (unnormalized), stats [2][H][nchunks] (max, sum) -> O [H*128].
+// Chunk weights are computed once in thread 0 and shared.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer PartO { float po[]; };
+layout(std430, binding = 1) readonly buffer Stats { float st[]; };
+layout(std430, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant, std430) uniform PC { uint H; uint nchunks; };
+
+shared float wts[8];
+shared float denom_s;
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint base = h * nchunks;
+    if (tid == 0u) {
+        float mx = -3.402823466e38;
+        for (uint c = 0; c < nchunks; ++c) mx = max(mx, st[base + c]);
+        float denom = 0.0;
+        for (uint c = 0; c < nchunks; ++c) {
+            const float sum = st[H * nchunks + base + c];
+            const float w = sum > 0.0 ? exp(st[base + c] - mx) : 0.0;
+            wts[c] = w;
+            denom += w * sum;
+        }
+        denom_s = denom;
+    }
+    barrier();
+    float acc = 0.0;
+    for (uint c = 0; c < nchunks; ++c) {
+        const float w = wts[c];
+        if (w > 0.0) acc += w * po[(base + c) * 128u + tid];
+    }
+    const float denom = denom_s;
+    o[h * 128u + tid] = denom > 0.0 ? acc / denom : 0.0;
+}

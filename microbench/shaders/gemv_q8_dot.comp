@@ -1,0 +1,50 @@
+#version 450
+// y[N] = W[N,K] (Q8_0) * x[K] (Q8_0, pre-quantized). Uses dotPacked4x8EXT (int8 dot).
+// x and W blocks: { f16 d; int8 qs[32]; } (34 bytes), viewed as packed int16 pairs.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_integer_dot_product : require
+
+struct block_q8_0_p16 {
+    float16_t d;
+    int16_t qs[16];
+};
+
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer X { block_q8_0_p16 x[]; };
+layout(std430, binding = 1) readonly buffer W { block_q8_0_p16 w[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint N; uint K; };
+
+shared float red[128];
+
+int pack_word(int16_t lo, int16_t hi) {
+    const uint u = (uint(int(lo)) & 0xFFFFu) | ((uint(int(hi)) & 0xFFFFu) << 16);
+    return int(u);
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (row >= N) return;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint nblocks = K >> 5;
+    const uint ngroups = nblocks * 8u;  // 4 int8 per group
+    float acc = 0.0;
+    for (uint g = tid; g < ngroups; g += 128u) {
+        const uint b = g >> 3;
+        const uint sub = g & 7u;
+        const block_q8_0_p16 blk = w[row * nblocks + b];
+        const block_q8_0_p16 blkA = x[b];
+        const int pa = pack_word(blkA.qs[sub * 2u], blkA.qs[sub * 2u + 1u]);
+        const int pb = pack_word(blk.qs[sub * 2u], blk.qs[sub * 2u + 1u]);
+        acc += float(dotPacked4x8EXT(pa, pb)) * float(blkA.d) * float(blk.d);
+    }
+    red[tid] = acc;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    if (tid == 0u) y[row] = red[0];
+}

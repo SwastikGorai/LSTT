@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+import math
+import re
+
+import numpy as np
+
+_WORD_RE = re.compile(r"\S+")
+
+
+def frame_rms_dbfs(pcm: np.ndarray, sample_rate: int = 16000, frame_ms: float = 20.0) -> float:
+
+    x = np.asarray(pcm, dtype=np.float32)
+    if x.size == 0:
+        return -math.inf
+    frame_len = max(1, int(sample_rate * frame_ms / 1000.0))
+    n = x.size // frame_len
+    if n:
+        frames = x[: n * frame_len].reshape(n, frame_len).astype(np.float64)
+        rms = float(np.sqrt(np.mean(frames * frames, axis=1)).max())
+    else:
+        rms = math.sqrt(float(np.mean(x.astype(np.float64) ** 2)))
+    return 20.0 * math.log10(max(rms, 1e-10))
+
+
+def gate_decision(
+    pcm: np.ndarray,
+    *,
+    enabled: bool = True,
+    threshold_dbfs: float = -60.0,
+    min_seconds: float = 0.25,
+    sample_rate: int = 16000,
+) -> tuple[bool, str]:
+
+    n = 0 if pcm is None else len(pcm)
+    if n == 0:
+        return False, "empty"
+    if n / sample_rate < min_seconds:
+        return False, "too_short"
+    if enabled and frame_rms_dbfs(pcm, sample_rate) < threshold_dbfs:
+        return False, "silent"
+    return True, "ok"
+
+
+def split_paragraphs(text: str) -> list[str]:
+
+    return [" ".join(line.split()) for line in (text or "").splitlines() if line.strip()]
+
+
+def _norm_word(token: str) -> str:
+    return re.sub(r"[^\w']+", "", token.lower()).strip("'")
+
+
+def strip_repetition_loop(text: str, *, min_repeats: int = 8, max_phrase: int = 3) -> str:
+
+    if not text or min_repeats < 2:
+        return text
+    matches = list(_WORD_RE.finditer(text))
+    words = [_norm_word(m.group()) for m in matches]
+    total = len(words)
+    for start in range(total):
+        for plen in range(1, max_phrase + 1):
+            if start + plen * min_repeats > total:
+                break
+            phrase = words[start : start + plen]
+            if any(not w for w in phrase):
+                continue
+            count = 1
+            while True:
+                j = start + count * plen
+                if j + plen <= total and words[j : j + plen] == phrase:
+                    count += 1
+                else:
+                    break
+            if count < min_repeats:
+                continue
+            keep_end = matches[start + plen - 1].end()
+            suffix_idx = start + count * plen
+            if suffix_idx < total:
+                suffix_start = matches[suffix_idx].start()
+                return text[:keep_end] + " " + text[suffix_start:]
+            tail = text[matches[total - 1].end() :]
+            return text[:keep_end] + (tail if tail.strip() else "")
+    return text

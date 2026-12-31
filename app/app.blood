@@ -1,0 +1,1096 @@
+namespace lstt
+
+@derive(Copy, Eq) pub enum Screen { Main, Settings, Scratchpad }
+@derive(Copy, Eq) pub enum UiStatus { Warming, Idle, Recording, Transcribing }
+@derive(Copy, Eq) pub enum WinId { Main }
+
+pub enum Msg {
+    Tick,
+    Quit,
+    OpenSettings,
+    CloseSettings,
+    SaveSettings,
+    BeginHotkeyCapture,
+    CancelHotkeyCapture,
+    HotkeyText { text: str },
+    SetMode(u64),
+    SetStyle(u64),
+    SetInsert(u64),
+    ToggleRestore,
+    ToggleGate,
+    GateText { text: str },
+    GateSet(i64),
+    TogglePreview,
+    PickMic(u64),
+    ModelText { text: str },
+    UseDefaultModel,
+    StartDownload,
+    CancelDownload,
+    CancelRecording,
+    OpenScratchpad,
+    CloseScratchpad,
+    ScratchContinue,
+    ScratchInput { text: str },
+    ScratchRecord,
+    ScratchSave,
+    ScratchSkip,
+    ScratchPlay,
+}
+
+pub struct ScratchState {
+    pub phase: u8, // 0 input, 1 reading/recording, 2 recorded
+    pub input_text: str,
+    pub paragraph: str,
+    pub clip: Vec<i16>,
+    pub recording: bool,
+    pub started_ns: i64,
+    pub elapsed_s: f64,
+    pub duration_s: f64,
+    pub note: str,
+    pub saved: u64,
+    pub milestone_shown: bool,
+    pub model_name: str,
+}
+
+pub struct AppState {
+    pub screen: Screen,
+    pub status: UiStatus,
+    pub config: lstt.config.Config,
+    pub prev_config: lstt.config.Config,
+    pub notice: str,
+    pub engine_device: str,
+    pub last_text: str,
+    pub last_outcome: str,
+    pub preview_text: str,
+    pub draft: lstt.config.Config,
+    pub gate_text: str,
+    pub mics: Vec<str>,
+    pub capturing_hotkey: bool,
+    pub key_capture: lstt.hotkeys.KeyCapture,
+    pub mouse_capture: lstt.hotkeys.MouseCapture,
+    pub settings_error: str,
+    pub recording_gen: u32,
+    pub next_preview_ns: i64,
+    pub preview_pending_gen: u32,
+    pub target_hwnd: u64,
+    pub job_gen: u32,
+    pub model_ready: bool,
+    pub model_missing: bool,
+    pub resolved_model: str,
+    pub reloading: bool,
+    pub hook: u64,
+    pub queue: u64,
+    pub dl_proc: u64,
+    pub audio: lstt.audio.AudioState,
+    pub downloading: bool,
+    pub download_done: u64,
+    pub download_error: str,
+    pub scratch: ScratchState,
+    pub temp_dir: str,
+}
+
+fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn resolved_model_for(cfg: lstt.config.Config) -> str needs { std.sys.Env, std.sys.Fs } {
+    if cfg.model_path.is_empty() {
+        lstt.config.default_model_path()
+    } else if cfg.model_path.len() >= 2 && cfg.model_path.byte(1) == 58u8 {
+        cfg.model_path.clone()
+    } else if cfg.model_path.starts_with("/") || cfg.model_path.starts_with("\\") {
+        cfg.model_path.clone()
+    } else {
+        std.path.join(lstt.config.app_root(), cfg.model_path)
+    }
+}
+
+fn start_hooks(cfg: lstt.config.Config, hook: u64) needs { lstt.win32.Win32 } {
+    lstt.win32.hooks_reset(hook)
+    let hk = lstt.hotkeys.parse_hotkey(cfg.hotkey) catch {
+        lstt.hotkeys.BadHotkey { .. } => return,
+    }
+    let hc = lstt.hotkeys.hook_config(hk, cfg.mode)
+    lstt.win32.hooks_configure(hook, hc.kind, hc.toggle != 0i32, hc.vk, hc.mods, hc.main_is_modifier != 0i32, hc.button)
+}
+
+fn new_scratch() -> ScratchState {
+    ScratchState {
+        phase: 0u8,
+        input_text: "",
+        paragraph: "",
+        clip: Vec.new<i16>(),
+        recording: false,
+        started_ns: 0i64,
+        elapsed_s: 0.0,
+        duration_s: 0.0,
+        note: "Type or paste ONE paragraph in your own words, then click Read it.",
+        saved: 0u64,
+        milestone_shown: false,
+        model_name: "",
+    }
+}
+
+fn new_state(
+    cfg: lstt.config.Config, model_missing: bool, resolved_model: str, temp_dir: str,
+    hook: u64, queue: u64, audio: lstt.audio.AudioState,
+) -> AppState {
+    AppState {
+        screen: Screen.Main,
+        status: UiStatus.Warming,
+        config: cfg.clone(),
+        prev_config: cfg.clone(),
+        notice: "Warming up...",
+        engine_device: "",
+        last_text: "",
+        last_outcome: "",
+        preview_text: "",
+        draft: cfg.clone(),
+        gate_text: std.text.show(cfg.gate_dbfs),
+        mics: Vec.new<str>(),
+        capturing_hotkey: false,
+        key_capture: lstt.hotkeys.KeyCapture {},
+        mouse_capture: lstt.hotkeys.MouseCapture {},
+        settings_error: "",
+        recording_gen: 0u32,
+        next_preview_ns: 0i64,
+        preview_pending_gen: 0u32,
+        target_hwnd: 0u64,
+        job_gen: 0u32,
+        model_ready: false,
+        model_missing,
+        resolved_model: resolved_model.clone(),
+        reloading: false,
+        hook,
+        queue,
+        dl_proc: 0u64,
+        audio: audio.clone(),
+        downloading: false,
+        download_done: 0u64,
+        download_error: "",
+        scratch: new_scratch(),
+        temp_dir: temp_dir.clone(),
+    }
+}
+
+// ---------------------------------------------------------------- state transitions
+
+fn open_settings(mut s: AppState) needs { lstt.win32.Win32, std.sys.Env, std.sys.Fs } {
+    if s.status is UiStatus.Recording || s.status is UiStatus.Transcribing {
+        s.notice = "Wait until the current recording finishes."
+        return
+    }
+    s.draft = s.config.clone()
+    s.gate_text = std.text.show(s.draft.gate_dbfs)
+    s.mics = lstt.audio.list_input_devices()
+    s.settings_error = ""
+    s.capturing_hotkey = false
+    s.screen = Screen.Settings
+    s.resolved_model = resolved_model_for(s.draft)
+    lstt.win32.hooks_set_capture(s.hook, true)
+}
+
+fn close_to_main(mut s: AppState) needs { lstt.win32.Win32 } {
+    s.screen = Screen.Main
+    s.capturing_hotkey = false
+    s.settings_error = ""
+    s.preview_text = ""
+    start_hooks(s.config, s.hook)
+}
+
+fn save_settings(mut s: AppState) needs { lstt.win32.Win32, std.sys.Env, std.sys.Fs } {
+    let hk = lstt.hotkeys.parse_hotkey(s.draft.hotkey) catch {
+        lstt.hotkeys.BadHotkey { .. } => {
+            s.settings_error = "Invalid shortcut. Use e.g. ctrl+alt+space or mouse.x1."
+            return
+        },
+    }
+    s.draft.hotkey = hk.spec.clone()
+    let gate_ok = try {
+        let f = std.num.parse_f64(s.gate_text.trim())?
+        f >= -120.0 && f <= 0.0
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if !gate_ok {
+        s.settings_error = "Energy gate threshold must be a number between -120 and 0 dBFS."
+        return
+    }
+    s.draft.gate_dbfs = std.num.parse_f64(s.gate_text.trim()) catch { std.Malformed { .. } => s.draft.gate_dbfs }
+    if !s.draft.mic.is_empty() {
+        let mic_ok = try {
+            let (_, canonical) = lstt.audio.resolve_input(s.draft.mic)?
+            s.draft.mic = canonical
+            true
+        } catch {
+            lstt.audio.AudioError { .. } => false,
+        }
+        if !mic_ok {
+            s.settings_error = "Microphone not found - pick another device."
+            return
+        }
+    }
+    if !s.draft.model_path.is_empty() {
+        let cand = resolved_model_for(s.draft)
+        if !path_exists(cand) {
+            s.settings_error = "Model file not found: ${cand}".clone()
+            return
+        }
+    }
+    let old_resolved = s.resolved_model.clone()
+    let save_ok = try {
+        lstt.config.save_config(s.draft, lstt.config.config_path())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !save_ok {
+        s.settings_error = "Could not save config."
+        return
+    }
+    s.prev_config = s.config.clone()
+    s.config = s.draft.clone()
+    s.screen = Screen.Main
+    s.capturing_hotkey = false
+    s.settings_error = ""
+    start_hooks(s.config, s.hook)
+    let new_resolved = resolved_model_for(s.config)
+    s.resolved_model = new_resolved.clone()
+    s.model_missing = !path_exists(new_resolved)
+    if new_resolved != old_resolved {
+        s.reloading = true
+        s.model_ready = false
+        s.status = UiStatus.Warming
+        s.notice = "Loading model..."
+        let _ = lstt.win32.cmd_push(s.queue, lstt.worker.CMD_RELOAD, 0u32, 0, true, 0u64, 0u64, "", new_resolved)
+    } else {
+        if s.model_missing {
+            s.notice = "Speech model not found - download it or choose a .gguf in Settings."
+        } else {
+            s.notice = "Settings saved."
+        }
+    }
+}
+
+fn begin_recording(mut s: AppState) needs { lstt.win32.Win32, std.sys.Clock, std.Unsafe } {
+    let resolved: Option<(i32, str)> = try { .Some(lstt.audio.resolve_input(s.config.mic)?) } catch {
+        lstt.audio.AudioError { message } => {
+            s.notice = "Microphone unavailable: $message".clone()
+            .None
+        },
+    }
+    let .Some(pair) = resolved else { return }
+    let (idx, _label) = pair
+    if !lstt.audio.start(mut s.audio, idx) {
+        s.notice = "Microphone capture failed."
+        return
+    }
+    s.recording_gen += 1u32
+    s.target_hwnd = lstt.win32.foreground_window()
+    s.next_preview_ns = std.time.wall_ns() + 1_100_000_000i64
+    s.preview_pending_gen = 0u32
+    s.preview_text = ""
+    s.last_outcome = ""
+    s.notice = ""
+    s.status = UiStatus.Recording
+}
+
+fn stop_recording(mut s: AppState) needs { lstt.win32.Win32, std.sys.Fs, std.Unsafe } {
+    let samples = lstt.audio.finish(mut s.audio)
+    s.preview_text = ""
+    s.preview_pending_gen = 0u32
+    s.recording_gen += 1u32
+    let gate = lstt.textutil.gate_decision(samples.view_of(), s.config.energy_gate, s.config.gate_dbfs, 0.25, 16000u64)
+    if !gate.ok {
+        s.status = UiStatus.Idle
+        if gate.reason == "silent" {
+            s.notice = "No speech detected - nothing transcribed (energy gate)."
+        } else if gate.reason == "empty" {
+            s.notice = "No audio captured - check the microphone."
+        } else {
+            s.notice = "Recording too short - nothing transcribed."
+        }
+        return
+    }
+    let wav = lstt.textutil.pcm16_wav_bytes(samples.view_of(), 16000u64)
+    let path = std.path.join(s.temp_dir, "lstt-job.wav")
+    let wrote = try {
+        std.sys.Fs.write(path, wav)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        s.status = UiStatus.Idle
+        s.notice = "Could not write the audio file."
+        return
+    }
+    s.job_gen += 1u32
+    let mode_i = if s.config.insert_mode == "type" { 1i32 } else { 0i32 }
+    let ok = lstt.win32.cmd_push(s.queue, lstt.worker.CMD_JOB, s.job_gen, mode_i, s.config.restore_clipboard, 250u64, s.target_hwnd, s.config.style, path)
+    if !ok {
+        s.status = UiStatus.Idle
+        s.notice = "Transcription queue is full."
+        return
+    }
+    s.status = UiStatus.Transcribing
+    s.notice = "Transcribing..."
+}
+
+fn finish_transcript(mut s: AppState, raw: str) needs { lstt.win32.Win32, std.sys.Clock } {
+    let text = lstt.textutil.strip_repetition_loop(raw, 8u64, 3u64)
+    if text.is_empty() {
+        s.status = UiStatus.Idle
+        s.last_text = ""
+        s.last_outcome = "empty"
+        s.notice = ""
+        return
+    }
+    let target = s.target_hwnd
+    let now_fg = lstt.win32.foreground_window()
+    let mode = s.config.insert_mode.clone()
+    let restore = s.config.restore_clipboard
+    if target == 0u64 || now_fg != target {
+        let _ = lstt.inject.copy_to_clipboard(text)
+        s.last_outcome = "focus-changed-copied"
+        s.last_text = text
+        s.notice = "Focus changed while transcribing - transcript copied to clipboard, not pasted."
+    } else {
+        let outcome = lstt.inject.insert_text(text, mode, restore, 250u64) catch {
+            lstt.inject.InsertFailed { .. } => {
+                let _ = lstt.inject.copy_to_clipboard(text)
+                s.notice = "Could not insert text. Transcript copied to clipboard instead."
+                "insert-failed"
+            },
+        }
+        s.last_outcome = outcome
+        s.last_text = text
+        if s.notice.starts_with("Transcribing") { s.notice = "" }
+    }
+    s.status = UiStatus.Idle
+}
+
+fn scratch_start_recording(mut s: AppState) needs { lstt.win32.Win32, std.sys.Clock, std.Unsafe } {
+    let resolved: Option<(i32, str)> = try { .Some(lstt.audio.resolve_input(s.config.mic)?) } catch {
+        lstt.audio.AudioError { message } => {
+            s.scratch.note = "Microphone unavailable: $message".clone()
+            .None
+        },
+    }
+    let .Some(pair) = resolved else { return }
+    let (idx, _label) = pair
+    if !lstt.audio.start(mut s.audio, idx) {
+        s.scratch.note = "Microphone capture failed."
+        return
+    }
+    s.scratch.recording = true
+    s.scratch.started_ns = std.time.wall_ns()
+    s.scratch.elapsed_s = 0.0
+    s.scratch.note = "Recording... click Stop when done (stops at 30 s)."
+}
+
+fn scratch_finish_recording(mut s: AppState) needs { lstt.win32.Win32, std.Unsafe } {
+    let samples = lstt.audio.finish(mut s.audio)
+    s.scratch.recording = false
+    let dur = samples.len().to_f64() / 16000.0
+    s.scratch.elapsed_s = dur
+    s.scratch.duration_s = dur
+    if !lstt.training_store.is_trainable_clip_seconds(dur, lstt.training_store.MIN_RECORD_SECONDS, lstt.training_store.MAX_RECORD_SECONDS) {
+        s.scratch.clip = Vec.new<i16>()
+        s.scratch.phase = 1u8
+        if dur < lstt.training_store.MIN_RECORD_SECONDS {
+            s.scratch.note = "Too short - click Record and try again."
+        } else {
+            s.scratch.note = "Clip is over 30 s - split the paragraph into shorter ones and record again."
+        }
+        return
+    }
+    s.scratch.clip = samples
+    s.scratch.phase = 2u8
+    if dur >= lstt.training_store.MAX_RECORD_SECONDS - 0.15 {
+        s.scratch.note = "Recorded ${dur} s - close to the 30 s limit; save or re-record.".clone()
+    } else {
+        s.scratch.note = "Recorded ${dur} s - save it or re-record.".clone()
+    }
+}
+
+fn scratch_save(mut s: AppState) needs { lstt.win32.Win32, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if s.scratch.phase != 2u8 || s.scratch.clip.is_empty() { return }
+    let saved = lstt.training_store.save_pair(
+        s.scratch.clip.view_of(), s.scratch.paragraph, "", s.config.style, s.scratch.model_name, "", "scratchpad",
+    ) catch {
+        lstt.training_store.StoreError { message } => {
+            s.scratch.note = "Could not save clip: $message".clone()
+            return
+        },
+    }
+    s.scratch.saved += 1u64
+    s.scratch.clip = Vec.new<i16>()
+    s.scratch.phase = 0u8
+    s.scratch.input_text = ""
+    s.scratch.paragraph = ""
+    s.scratch.elapsed_s = 0.0
+    s.scratch.duration_s = 0.0
+    if lstt.training_store.should_offer_milestone(s.scratch.saved, s.scratch.milestone_shown, lstt.training_store.MILESTONE_CLIPS) {
+        s.scratch.milestone_shown = true
+        s.scratch.note = "Saved clip ${saved.id}. 16 clips saved - keep recording paragraphs or click Done.".clone()
+    } else {
+        s.scratch.note = "Saved clip ${saved.id} (${s.scratch.saved} total). Type or paste the next paragraph.".clone()
+    }
+}
+
+// ---------------------------------------------------------------- event handlers
+
+fn handle_tick(mut s: AppState) needs { lstt.win32.Win32, std.sys.Env, std.sys.Fs, std.sys.Clock, std.Unsafe } {
+    lstt.audio.poll(mut s.audio)
+    // worker events
+    loop {
+        let .Some(ev) = lstt.win32.event_pop(s.queue) else { break }
+        if ev.kind == lstt.worker.EV_READY {
+            s.engine_device = ev.text.clone()
+            s.model_ready = true
+            s.model_missing = !path_exists(resolved_model_for(s.config))
+            if s.status is UiStatus.Warming { s.status = UiStatus.Idle }
+            s.reloading = false
+            if s.notice.starts_with("Warming") || s.notice.starts_with("Loading model") {
+                s.notice = ""
+            }
+        } else if ev.kind == lstt.worker.EV_READY_ERROR {
+            s.model_ready = false
+            s.engine_device = ""
+            s.model_missing = !path_exists(resolved_model_for(s.config))
+            if s.model_missing {
+                s.notice = "Speech model not found - download it or choose a .gguf in Settings."
+            } else {
+                s.notice = "Engine not ready: ${ev.text}".clone()
+            }
+        } else if ev.kind == lstt.worker.EV_RELOAD_ERROR {
+            if s.reloading {
+                s.reloading = false
+                s.config = s.prev_config.clone()
+                s.draft = s.prev_config.clone()
+                let _ = try {
+                    lstt.config.save_config(s.config, lstt.config.config_path())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                s.resolved_model = resolved_model_for(s.config)
+                s.model_missing = !path_exists(s.resolved_model)
+            }
+            s.notice = "Could not load model - reverted to the previous one: ${ev.text}".clone()
+        } else if ev.kind == lstt.worker.EV_TRANSCRIPT {
+            if ev.gen == s.job_gen && s.status is UiStatus.Transcribing {
+                finish_transcript(mut s, ev.text)
+            }
+        } else if ev.kind == lstt.worker.EV_TRANSCRIBE_ERROR {
+            if ev.gen == s.job_gen {
+                s.status = UiStatus.Idle
+                s.last_outcome = "transcribe-failed"
+                s.notice = "Transcription failed: ${ev.text}".clone()
+            }
+        } else if ev.kind == lstt.worker.EV_PREVIEW {
+            if ev.gen == s.preview_pending_gen && s.recording_gen == ev.gen && s.status is UiStatus.Recording {
+                s.preview_text = lstt.textutil.strip_repetition_loop(ev.text, 8u64, 3u64)
+                s.preview_pending_gen = 0u32
+            }
+        }
+    }
+
+    // hook events
+    if s.screen is Screen.Settings && s.capturing_hotkey {
+        loop {
+            let .Some(ev) = lstt.win32.hooks_poll(s.hook) else { break }
+            if ev.kind == 4 {
+                let r = lstt.hotkeys.key_capture_feed(mut s.key_capture, ev.code, ev.down)
+                if r.done {
+                    if r.has_spec { s.draft.hotkey = r.spec }
+                    s.capturing_hotkey = false
+                }
+            } else if ev.kind == 5 {
+                let r = lstt.hotkeys.mouse_capture_feed(mut s.mouse_capture, ev.code.to_i32(), ev.down)
+                if r.done {
+                    if r.has_spec { s.draft.hotkey = r.spec }
+                    s.capturing_hotkey = false
+                }
+            }
+        }
+    } else if s.screen is Screen.Main {
+        loop {
+            let .Some(ev) = lstt.win32.hooks_poll(s.hook) else { break }
+            if ev.kind == 1 {
+                if s.status is UiStatus.Idle && s.model_ready && s.reloading == false {
+                    begin_recording(mut s)
+                }
+            } else if ev.kind == 2 {
+                if s.status is UiStatus.Recording { stop_recording(mut s) }
+            } else if ev.kind == 3 {
+                if s.status is UiStatus.Recording {
+                    lstt.audio.cancel(mut s.audio)
+                    s.recording_gen += 1u32
+                    s.preview_text = ""
+                    s.preview_pending_gen = 0u32
+                    s.status = UiStatus.Idle
+                    s.notice = "Recording cancelled."
+                }
+            }
+        }
+    } else {
+        // Settings/Scratchpad: drain stray events
+        loop {
+            let .Some(_ev) = lstt.win32.hooks_poll(s.hook) else { break }
+        }
+    }
+
+    // scratchpad recording timer
+    if s.screen is Screen.Scratchpad && s.scratch.recording {
+        let now = std.time.wall_ns()
+        let elapsed = (now - s.scratch.started_ns).to_f64() / 1_000_000_000.0
+        s.scratch.elapsed_s = elapsed
+        if elapsed >= lstt.training_store.MAX_RECORD_SECONDS {
+            scratch_finish_recording(mut s)
+        }
+    }
+
+    // live preview
+    if s.screen is Screen.Main && s.status is UiStatus.Recording && s.config.stream_preview && s.preview_pending_gen == 0u32 {
+        let now = std.time.wall_ns()
+        if now >= s.next_preview_ns {
+            let snap = lstt.audio.snapshot(mut s.audio)
+            let dur = snap.len().to_f64() / 16000.0
+            if dur >= 1.0 {
+                s.next_preview_ns = now + 900_000_000i64
+                let gate = lstt.textutil.gate_decision(snap.view_of(), s.config.energy_gate, s.config.gate_dbfs, 1.0, 16000u64)
+                if gate.ok {
+                    let wav = lstt.textutil.pcm16_wav_bytes(snap.view_of(), 16000u64)
+                    let path = std.path.join(s.temp_dir, "lstt-preview.wav")
+                    let wrote = try {
+        std.sys.Fs.write(path, wav)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+                    if wrote {
+                        let gen = s.recording_gen
+                        let ok = lstt.win32.cmd_push(s.queue, lstt.worker.CMD_PREVIEW, gen, 0, true, 0u64, 0u64, s.config.style, path)
+                        if ok { s.preview_pending_gen = gen }
+                    }
+                }
+            } else {
+                s.next_preview_ns = now + 150_000_000i64
+            }
+        }
+    }
+
+    // model download polling
+    if s.downloading {
+        let rc = lstt.modeldl.poll_download(s.dl_proc)
+        if rc == -1 {
+            let dest = std.path.join(lstt.config.models_dir(), lstt.config.DEFAULT_MODEL_NAME)
+            s.download_done = lstt.modeldl.download_progress(dest)
+        } else if rc != -2 {
+            s.downloading = false
+            s.dl_proc = 0u64
+            let dest = std.path.join(lstt.config.models_dir(), lstt.config.DEFAULT_MODEL_NAME)
+            if rc == 0 {
+                if lstt.modeldl.finish_download(dest) {
+                    s.download_done = lstt.modeldl.MODEL_SIZE
+                    s.download_error = ""
+                    if !s.config.model_path.is_empty() {
+                        s.config.model_path = ""
+                        s.prev_config = s.config.clone()
+                        let _ = try {
+                    lstt.config.save_config(s.config, lstt.config.config_path())?
+                    true
+                } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                    }
+                    s.resolved_model = dest.clone()
+                    s.model_missing = false
+                    s.reloading = true
+                    s.model_ready = false
+                    s.status = UiStatus.Warming
+                    s.notice = "Model downloaded - loading..."
+                    let _ = lstt.win32.cmd_push(s.queue, lstt.worker.CMD_RELOAD, 0u32, 0, true, 0u64, 0u64, "", dest)
+                } else {
+                    s.download_error = "Downloaded model failed size/SHA-256 verification."
+                }
+            } else {
+                s.download_error = "Download failed (curl exit ${rc}).".clone()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- UI drawing
+
+fn button_style() -> ui.kit.ButtonStyle {
+    ui.kit.ButtonStyle { kind: .Secondary, size: .Md, radius: 8.0, fill: false }
+}
+
+fn primary_style() -> ui.kit.ButtonStyle {
+    ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: 8.0, fill: true }
+}
+
+fn danger_style() -> ui.kit.ButtonStyle {
+    ui.kit.ButtonStyle { kind: .Danger, size: .Md, radius: 8.0, fill: false }
+}
+
+fn draw_main(s: AppState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let body = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    let card = v.style(ui.Style {
+        bg: .Some(t.surface), radius: 12.0, corners: .Squircle,
+        border_w: 1.0, border: .Some(t.border), clip_children: true
+    })
+    v.col("main", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("statusrow", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let label = match s.status {
+                .Warming => "Warming up",
+                .Idle => "Ready",
+                .Recording => "Recording",
+                .Transcribing => "Transcribing",
+            }
+            let tone = match s.status {
+                .Warming => ui.kit.BadgeTone.Neutral,
+                .Idle => ui.kit.BadgeTone.Ok,
+                .Recording => ui.kit.BadgeTone.Danger,
+                .Transcribing => ui.kit.BadgeTone.Warn,
+            }
+            ui.kit.badge(mut v, "state", label, tone, .Dark)
+            v.text("hint", "${s.config.hotkey} (${s.config.mode})", muted)
+        }
+        if !s.notice.is_empty() { v.text("notice", s.notice, muted) }
+        if s.model_missing {
+            ui.kit.callout(mut v, "missing", .Warn, "Speech model not found", s.resolved_model, .Dark)
+            if s.downloading {
+                let total = lstt.modeldl.MODEL_SIZE.to_f64()
+                let ratio = (s.download_done.to_f64() / total).to_f32()
+                let pct = s.download_done * 100u64 / lstt.modeldl.MODEL_SIZE
+                ui.kit.progress_bar(mut v, "dlbar", ratio, 340.0, .Dark)
+                v.row("dlrow", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("dltext", "Downloading ${pct}% (${s.download_done / 1_000_000u64} / 527 MB)", muted)
+                    v.space()
+                    ui.kit.button(mut v, "dlcancel", "Cancel", button_style(), .Dark, .CancelDownload)
+                }
+            } else {
+                v.row("dlactions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    ui.kit.button(mut v, "dldownload", "Download official model (~503 MB)", primary_style(), .Dark, .StartDownload)
+                    ui.kit.button(mut v, "dlsettings", "Choose model...", button_style(), .Dark, .OpenSettings)
+                }
+            }
+            if !s.download_error.is_empty() { v.text("dlerror", s.download_error, muted) }
+        }
+        v.col("textcard", ui.Box { style: card, pad: ui.Insets.all(14.0), gap: 6.0 }) { mut v =>
+            if s.status is UiStatus.Recording {
+                let live = if s.preview_text.is_empty() { "Listening..." } else { s.preview_text }
+                v.text("live", live, body)
+            } else {
+                let idle_text = if s.last_text.is_empty() {
+                    "Press your shortcut and speak. The transcript appears here."
+                } else {
+                    s.last_text
+                }
+                v.text("last", idle_text, body)
+            }
+            if !s.last_outcome.is_empty() { v.text("outcome", "Last insert: ${s.last_outcome}", muted) }
+        }
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "settings", "Settings", button_style(), .Dark, .OpenSettings)
+            ui.kit.button(mut v, "personalize", "Personalize", button_style(), .Dark, .OpenScratchpad)
+            if s.status is UiStatus.Recording {
+                ui.kit.button(mut v, "cancelrec", "Cancel recording", danger_style(), .Dark, .CancelRecording)
+            }
+            v.space()
+            ui.kit.button(mut v, "quit", "Quit", button_style(), .Dark, .Quit)
+        }
+        if !s.engine_device.is_empty() {
+            v.text("engine", "Engine: ${s.engine_device} | Model: ${s.resolved_model}", muted)
+        }
+    }
+}
+
+fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let card = v.style(ui.Style {
+        bg: .Some(t.surface), radius: 12.0, corners: .Squircle,
+        border_w: 1.0, border: .Some(t.border), clip_children: true
+    })
+    v.col("settings", ui.Box { gap: 10.0 }) { mut v =>
+        v.text("title", "Settings", v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) }))
+        if !s.settings_error.is_empty() { v.text("err", s.settings_error, v.style(ui.Style { color: .Some(t.accent) })) }
+        v.col("form", ui.Box { style: card, pad: ui.Insets.all(12.0), gap: 8.0 }) { mut v =>
+            v.text("hotkeylabel", "Shortcut", muted)
+            v.field("hotkey", "Shortcut", s.draft.hotkey, ui.FieldSpec {}, { move text => .HotkeyText { text: move text } })
+            v.row("hotkeyrow", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                if s.capturing_hotkey {
+                    v.text("capturing", "Press keys or a mouse button... (Esc cancels)", muted)
+                    ui.kit.button(mut v, "capturecancel", "Stop capture", button_style(), .Dark, .CancelHotkeyCapture)
+                } else {
+                    ui.kit.button(mut v, "capture", "Capture shortcut", button_style(), .Dark, .BeginHotkeyCapture)
+                }
+            }
+            v.text("modelabel", "Trigger mode", muted)
+            ui.kit.segments(mut v, "mode", ["Hold", "Toggle"], if s.draft.mode == "toggle" { 1u64 } else { 0u64 }, 220.0, .Dark, { ix => .SetMode(ix) })
+            v.text("stylelabel", "Transcript style", muted)
+            ui.kit.segments(mut v, "style", ["Verbatim", "Clean"], if s.draft.style == "clean" { 1u64 } else { 0u64 }, 220.0, .Dark, { ix => .SetStyle(ix) })
+            v.text("insertlabel", "Insert at cursor", muted)
+            ui.kit.segments(mut v, "insert", ["Paste", "Type"], if s.draft.insert_mode == "type" { 1u64 } else { 0u64 }, 220.0, .Dark, { ix => .SetInsert(ix) })
+            ui.kit.switch(mut v, "restore", "Restore clipboard after paste", s.draft.restore_clipboard, .ToggleRestore, .Dark)
+            ui.kit.switch(mut v, "gate", "Energy gate (skip silence)", s.draft.energy_gate, .ToggleGate, .Dark)
+            v.row("gaterow", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.field("gate_text", "Gate threshold (dBFS)", s.gate_text, ui.FieldSpec { w: .Fixed(140.0), h: .Fixed(34.0) }, { move text => .GateText { text: move text } })
+                let spec = ui.kit.SliderSpec { min: -120.0, max: 0.0, step: 1.0, width: 180.0, disabled: !s.draft.energy_gate }
+                ui.kit.slider(mut v, "gate_slider", "", s.draft.gate_dbfs.to_f32(), spec, .Dark, { val => .GateSet(std.f64.round(val.to_f64()).to_i64()) })
+            }
+            ui.kit.switch(mut v, "preview", "Live preview while recording", s.draft.stream_preview, .TogglePreview, .Dark)
+        }
+        v.col("miccard", ui.Box { style: card, pad: ui.Insets.all(12.0), gap: 6.0 }) { mut v =>
+            v.text("miclabel", "Microphone", muted)
+            let default_selected = s.draft.mic.is_empty()
+            let default_kind = if default_selected { primary_style() } else { button_style() }
+            ui.kit.button(mut v, "mic_default", if default_selected { "> Default microphone" } else { "Default microphone" }, default_kind, .Dark, .PickMic(0u64))
+            let i: u64 = 0
+            while i < s.mics.len() {
+                let selected = !default_selected && s.draft.mic == s.mics[i]
+                let label = if selected { "> ${s.mics[i]}" } else { s.mics[i].clone() }
+                let kind = if selected { primary_style() } else { button_style() }
+                ui.kit.button(mut v, "mic_${i}", label, kind, .Dark, .PickMic(i + 1u64))
+                i += 1u64
+            }
+        }
+        v.col("modelcard", ui.Box { style: card, pad: ui.Insets.all(12.0), gap: 6.0 }) { mut v =>
+            v.text("modellabel", "Model (.gguf)", muted)
+            v.field("model_path", "Leave empty for the default model", s.draft.model_path, ui.FieldSpec {}, { move text => .ModelText { text: move text } })
+            v.row("modelrow", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.button(mut v, "model_default", "Use default model", button_style(), .Dark, .UseDefaultModel)
+                if s.model_missing {
+                    ui.kit.button(mut v, "model_download", "Download official model", primary_style(), .Dark, .StartDownload)
+                }
+            }
+            v.text("modelhint", "Current model file: ${s.resolved_model}", muted)
+        }
+        v.row("footer", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "save", "Save", primary_style(), .Dark, .SaveSettings)
+            ui.kit.button(mut v, "cancel", "Cancel", button_style(), .Dark, .CloseSettings)
+        }
+    }
+}
+
+fn draw_scratchpad(s: AppState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let body = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    let card = v.style(ui.Style {
+        bg: .Some(t.surface), radius: 12.0, corners: .Squircle,
+        border_w: 1.0, border: .Some(t.border), clip_children: true
+    })
+    v.col("scratch", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("scrhead", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("title", "Personalize (scratchpad)", v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) }))
+            v.space()
+            v.text("saved", "${s.scratch.saved} saved", muted)
+        }
+        v.text("note", s.scratch.note, muted)
+        if s.scratch.phase == 0u8 {
+            v.col("inputcard", ui.Box { style: card, pad: ui.Insets.all(12.0), gap: 8.0 }) { mut v =>
+                v.text("inputlabel", "Type or paste ONE paragraph in your own words, then read it aloud.", body)
+                v.field("paragraph", "Paragraph", s.scratch.input_text, ui.FieldSpec {}, { move text => .ScratchInput { text: move text } })
+                v.row("inputactions", ui.Box { gap: 8.0 }) { mut v =>
+                    ui.kit.button(mut v, "readit", "Read it", primary_style(), .Dark, .ScratchContinue)
+                    ui.kit.button(mut v, "inputskip", "Skip", button_style(), .Dark, .ScratchSkip)
+                }
+            }
+        } else if s.scratch.phase == 1u8 {
+            v.col("readcard", ui.Box { style: card, pad: ui.Insets.all(12.0), gap: 8.0 }) { mut v =>
+                v.text("readlabel", "Read this paragraph aloud:", muted)
+                v.text("paragraph", s.scratch.paragraph, body)
+                v.text("timer", if s.scratch.recording { "Recording ${s.scratch.elapsed_s} s / 30 s" } else { "Ready to record" }, muted)
+                v.row("recactions", ui.Box { gap: 8.0 }) { mut v =>
+                    if s.scratch.recording {
+                        ui.kit.button(mut v, "stoprec", "Stop", danger_style(), .Dark, .ScratchRecord)
+                    } else {
+                        ui.kit.button(mut v, "startrec", "Record", primary_style(), .Dark, .ScratchRecord)
+                    }
+                    ui.kit.button(mut v, "skip", "Skip", button_style(), .Dark, .ScratchSkip)
+                }
+            }
+        } else {
+            v.col("recapp", ui.Box { style: card, pad: ui.Insets.all(12.0), gap: 8.0 }) { mut v =>
+                v.text("paragraph", s.scratch.paragraph, body)
+                v.text("duration", "Recorded ${s.scratch.duration_s} s", muted)
+                v.row("saveactions", ui.Box { gap: 8.0 }) { mut v =>
+                    ui.kit.button(mut v, "save", "Save & next", primary_style(), .Dark, .ScratchSave)
+                    ui.kit.button(mut v, "play", "Play", button_style(), .Dark, .ScratchPlay)
+                    ui.kit.button(mut v, "rerecord", "Re-record", button_style(), .Dark, .ScratchContinue)
+                }
+            }
+        }
+        v.row("scrfooter", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "done", "Done", button_style(), .Dark, .CloseScratchpad)
+        }
+    }
+}
+
+fn draw(id: WinId, s: AppState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(18.0) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.row("titlebar", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("apptitle", "LSTT", v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) }))
+            v.space()
+            let sub = match s.screen {
+                .Main => "Local dictation",
+                .Settings => "Settings",
+                .Scratchpad => "Personalize",
+            }
+            v.text("sub", sub, v.style(ui.Style { color: .Some(t.muted) }))
+        }
+        match s.screen {
+            .Main => draw_main(s, mut v),
+            .Settings => v.scroll("content", ui.Box.fill(), { mut v => draw_settings(s, mut v) }),
+            .Scratchpad => v.scroll("content", ui.Box.fill(), { mut v => draw_scratchpad(s, mut v) }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- update
+
+fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { lstt.win32.Win32, std.sys.Env, std.sys.Fs, std.sys.Clock, std.Unsafe } {
+    match move msg {
+        .Tick => handle_tick(mut s),
+        .Quit => cmds.quit(),
+        .OpenSettings => open_settings(mut s),
+        .CloseSettings => close_to_main(mut s),
+        .SaveSettings => save_settings(mut s),
+        .BeginHotkeyCapture => {
+            // Drop key events queued before capture mode (e.g. the Enter that activated the button).
+            loop {
+                let .Some(_ev) = lstt.win32.hooks_poll(s.hook) else { break }
+            }
+            s.capturing_hotkey = true
+            s.key_capture = lstt.hotkeys.KeyCapture {}
+            s.mouse_capture = lstt.hotkeys.MouseCapture {}
+        },
+        .CancelHotkeyCapture => s.capturing_hotkey = false,
+        .HotkeyText { text } => s.draft.hotkey = text,
+        .SetMode(i) => s.draft.mode = if i == 1u64 { "toggle" } else { "hold" },
+        .SetStyle(i) => s.draft.style = if i == 1u64 { "clean" } else { "verbatim" },
+        .SetInsert(i) => s.draft.insert_mode = if i == 1u64 { "type" } else { "paste" },
+        .ToggleRestore => s.draft.restore_clipboard = !s.draft.restore_clipboard,
+        .ToggleGate => s.draft.energy_gate = !s.draft.energy_gate,
+        .GateText { text } => {
+            s.gate_text = text
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(s.gate_text.trim())?) } catch {
+                std.Malformed { .. } => .None,
+            }
+            if parsed is .Some(f) {
+                if f >= -120.0 && f <= 0.0 { s.draft.gate_dbfs = f }
+            }
+        },
+        .GateSet(i) => {
+            let f = i.to_f64()
+            if f >= -120.0 && f <= 0.0 {
+                s.draft.gate_dbfs = f
+                s.gate_text = std.text.show(f)
+            }
+        },
+        .TogglePreview => s.draft.stream_preview = !s.draft.stream_preview,
+        .PickMic(i) => {
+            if i == 0u64 {
+                s.draft.mic = ""
+            } else if i - 1u64 < s.mics.len() {
+                s.draft.mic = s.mics[i - 1u64].clone()
+            }
+        },
+        .ModelText { text } => {
+            s.draft.model_path = text
+        },
+        .UseDefaultModel => s.draft.model_path = "",
+        .StartDownload => {
+            if !s.downloading {
+                let dest = std.path.join(lstt.config.models_dir(), lstt.config.DEFAULT_MODEL_NAME)
+                let proc = lstt.modeldl.start_download(dest)
+                if proc != 0u64 {
+                    s.downloading = true
+                    s.dl_proc = proc
+                    s.download_done = 0u64
+                    s.download_error = ""
+                    s.notice = "Downloading the official model..."
+                } else {
+                    s.download_error = "Could not start curl.exe for the download."
+                }
+            }
+        },
+        .CancelDownload => {
+            if s.downloading {
+                lstt.modeldl.cancel_download(s.dl_proc)
+                s.dl_proc = 0u64
+                s.downloading = false
+                s.download_error = "Download cancelled."
+            }
+        },
+        .CancelRecording => {
+            if s.status is UiStatus.Recording {
+                lstt.audio.cancel(mut s.audio)
+                s.recording_gen += 1u32
+                s.preview_text = ""
+                s.preview_pending_gen = 0u32
+                s.status = UiStatus.Idle
+                s.notice = "Recording cancelled."
+            }
+        },
+        .OpenScratchpad => {
+            if s.status is UiStatus.Recording || s.status is UiStatus.Transcribing {
+                s.notice = "Wait until the current recording finishes."
+            } else {
+                s.screen = Screen.Scratchpad
+                s.scratch = new_scratch()
+                let mfull = resolved_model_for(s.config)
+                s.scratch.model_name = match std.path.file_name_view_in(std.path.host_flavor(), mfull) {
+                    .Some(v) => v.to_owned(),
+                    .None => mfull.clone(),
+                }
+                lstt.win32.hooks_set_capture(s.hook, true)
+            }
+        },
+        .CloseScratchpad => {
+            if s.scratch.recording {
+                lstt.audio.cancel(mut s.audio)
+                s.scratch.recording = false
+            }
+            lstt.win32.stop_sound()
+            close_to_main(mut s)
+        },
+        .ScratchContinue => {
+            if s.scratch.phase == 0u8 {
+                let paras = lstt.textutil.split_paragraphs(s.scratch.input_text)
+                if paras.len() != 1u64 {
+                    s.scratch.note = "Type or paste exactly ONE paragraph at a time."
+                } else {
+                    s.scratch.paragraph = paras[0].clone()
+                    s.scratch.phase = 1u8
+                    s.scratch.clip = Vec.new<i16>()
+                    s.scratch.note = "Read the paragraph aloud, then click Record."
+                }
+            } else if s.scratch.phase == 2u8 {
+                s.scratch.phase = 1u8
+                s.scratch.clip = Vec.new<i16>()
+                s.scratch.note = "Click Record to try again."
+            }
+        },
+        .ScratchInput { text } => s.scratch.input_text = text,
+        .ScratchRecord => {
+            if s.scratch.phase == 1u8 {
+                if s.scratch.recording {
+                    scratch_finish_recording(mut s)
+                } else {
+                    scratch_start_recording(mut s)
+                }
+            }
+        },
+        .ScratchSave => scratch_save(mut s),
+        .ScratchPlay => {
+            if s.scratch.clip.len() > 0u64 {
+                let wav = lstt.textutil.pcm16_wav_bytes(s.scratch.clip.view_of(), 16000u64)
+                let path = std.path.join(s.temp_dir, "lstt-play.wav")
+                let wrote = try {
+                    std.sys.Fs.write(path, wav)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if wrote {
+                    if lstt.win32.play_sound_file(path) {
+                        s.scratch.note = "Playing the recorded clip.".clone()
+                    } else {
+                        s.scratch.note = "Could not play the recorded clip.".clone()
+                    }
+                } else {
+                    s.scratch.note = "Could not write the playback file.".clone()
+                }
+            }
+        },
+        .ScratchSkip => {
+            if s.scratch.recording {
+                lstt.audio.cancel(mut s.audio)
+                s.scratch.recording = false
+            }
+            lstt.win32.stop_sound()
+            s.scratch.phase = 0u8
+            s.scratch.clip = Vec.new<i16>()
+            s.scratch.input_text = ""
+            s.scratch.paragraph = ""
+            s.scratch.note = "Type or paste ONE paragraph in your own words, then click Read it."
+        },
+    }
+}
+
+// ---------------------------------------------------------------- shell + main
+
+fn shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
+    sh.every("tick", std.time.millis(30), .Tick)
+    sh.window(WinId.Main, "LSTT", 480.0, 640.0)
+    sh.on_close(.Quit)
+    sh.on_quit(.Quit)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    provide { std.Unsafe, lstt.win32.Win32, lstt.transcribe.Abi } {
+        let instance = lstt.win32.single_instance()
+        if instance == 0u64 {
+            lstt.win32.message_box("LSTT is already running.", "LSTT")
+            return 0
+        }
+        let cfg = lstt.config.load_config(lstt.config.config_path())
+        let resolved = resolved_model_for(cfg)
+        let missing = !path_exists(resolved)
+        let temp = std.sys.Env.var("TEMP") ?? lstt.config.config_dir()
+        let hook = lstt.win32.hooks_new()
+        let queue = lstt.win32.queues_new()
+        if hook == 0u64 || queue == 0u64 {
+            lstt.win32.message_box("LSTT could not initialize its shared state.", "LSTT")
+            lstt.win32.close_handle(instance)
+            return 1
+        }
+        let transcribe_dir = std.path.join(lstt.config.app_root(), "transcribe-native-windows-x86_64-cpu-vulkan")
+        match lstt.engine.engine_paths() {
+            .Some(pair) => {
+                let (exe, shaders) = pair
+                lstt.win32.worker_set_paths(queue, exe, shaders, transcribe_dir)
+            },
+            .None => {
+                lstt.win32.worker_set_paths(queue, "", "", transcribe_dir)
+            },
+        }
+        let _ = lstt.win32.cmd_push(queue, lstt.worker.CMD_RELOAD, 0u32, 0, true, 0u64, 0u64, "", resolved)
+        start_hooks(cfg, hook)
+        let state = new_state(cfg, missing, resolved, temp, hook, queue, lstt.audio.new_state())
+        let rc: u8 = provide { std.tasks.PoolTasks } {
+            scope {
+                let worker_task = fork { lstt.worker.run(queue) }
+                let hook_task = fork { lstt.win32.hooks_thread_main(hook) }
+                let rc: u8 = provide { ui.WindowHost } {
+                    let r = ui.app.Runner.open<WinId, Msg>()
+                    defer r.close()
+                    while r.next(mut state, shell, draw, update) {}
+                    0u8
+                }
+                lstt.win32.hooks_shutdown(hook)
+                let _ = lstt.win32.cmd_push(queue, lstt.worker.CMD_STOP, 0u32, 0, true, 0u64, 0u64, "", "")
+                hook_task.join_ok()
+                worker_task.join_ok()
+                rc
+            }
+        }
+        lstt.audio.cancel(mut state.audio)
+        lstt.win32.hooks_drop(hook)
+        lstt.win32.queues_drop(queue)
+        lstt.win32.close_handle(instance)
+        rc
+    }
+}

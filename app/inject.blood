@@ -1,0 +1,37 @@
+namespace lstt.inject
+
+@derive(Copy) pub struct InsertFailed {}
+
+pub fn get_foreground_window() -> u64 needs { lstt.win32.Win32 } {
+    lstt.win32.foreground_window()
+}
+
+pub fn copy_to_clipboard(text: str) -> bool needs { lstt.win32.Win32 } {
+    lstt.win32.clipboard_set_text(text)
+}
+
+/// Inserts `text` at the cursor: pastes via clipboard (restoring the previous clipboard) or types it.
+pub fn insert_text(
+    text: str, mode: str, restore: bool, settle_ms: u64,
+) -> str needs { lstt.win32.Win32, std.sys.Clock } fails { InsertFailed } {
+    if text.is_empty() { return "empty".clone() }
+    if mode == "type" {
+        if !lstt.win32.send_unicode(text) { fail InsertFailed {} }
+        return "typed".clone()
+    }
+    let .Some(snap) = lstt.win32.clipboard_snapshot() else { fail InsertFailed {} }
+    if restore && snap.has_other {
+        if !lstt.win32.send_unicode(text) { fail InsertFailed {} }
+        return "typed-clipboard-preserved".clone()
+    }
+    if !lstt.win32.clipboard_set_text(text) { fail InsertFailed {} }
+    std.time.sleep(std.time.millis(20))
+    if !lstt.win32.send_ctrl_v() { fail InsertFailed {} }
+    if !restore {
+        let _ = snap
+        return "pasted-clipboard-kept".clone()
+    }
+    std.time.sleep(std.time.millis(settle_ms.to_i64()))
+    let _ = lstt.win32.clipboard_restore(snap)
+    "pasted".clone()
+}
